@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { expandHome, resolveBin, runSoft, safeToken, win, spawnArgsFor, normalizePathCmp } from '../core.mjs';
 import { integrationStatus } from '../herdr.mjs';
 
@@ -33,7 +33,24 @@ export function parseCodexRateLimits(result) {
   return rows;
 }
 
-export function queryCodexQuota(codexHomeDir, env = process.env) {
+function killProcessTree(child) {
+  if (!child || !child.pid) return;
+  try {
+    if (win) {
+      spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 4000,
+      });
+    } else {
+      child.kill('SIGTERM');
+    }
+  } catch {
+    try { child.kill(); } catch {}
+  }
+}
+
+function queryCodexQuotaOnce(codexHomeDir, env = process.env, timeoutMs = 25000) {
   return new Promise((resolve, reject) => {
     const childEnv = { ...env };
     if (codexHomeDir) childEnv.CODEX_HOME = expandHome(codexHomeDir);
@@ -53,10 +70,10 @@ export function queryCodexQuota(codexHomeDir, env = process.env) {
       done = true;
       clearTimeout(timer);
       try { p.stdin.end(); } catch {}
-      try { p.kill(); } catch {}
+      killProcessTree(p);
       err ? reject(err) : resolve(val);
     };
-    const timer = setTimeout(() => finish(Error('Codex quota query timeout')), 18000);
+    const timer = setTimeout(() => finish(Error('Codex quota query timeout')), timeoutMs);
     const send = (o) => {
       try { p.stdin.write(JSON.stringify(o) + '\n'); } catch (e) { finish(e); }
     };
@@ -86,6 +103,23 @@ export function queryCodexQuota(codexHomeDir, env = process.env) {
     });
     send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'phaseherd-quota', title: 'PhaseHerd Quota Probe', version: '1.0.0' } } });
   });
+}
+
+export async function queryCodexQuota(codexHomeDir, env = process.env) {
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await queryCodexQuotaOnce(codexHomeDir, env, 25000);
+    } catch (e) {
+      lastErr = e;
+      if (attempt === 0 && /timeout|exited before returning/i.test(e.message || '')) {
+        await new Promise((r) => setTimeout(r, 800));
+        continue;
+      }
+      throw e;
+    }
+  }
+  throw lastErr;
 }
 
 function profileEnv(profile = {}, baseEnv = process.env) {
