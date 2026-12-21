@@ -1,0 +1,186 @@
+import path from 'node:path';
+import { packageVersion } from './core.mjs';
+import { formatDoctorReport, runDoctor } from './doctor.mjs';
+import { runConfigure } from './configure.mjs';
+import {
+  enqueueControl,
+  initProject,
+  planUpgrade,
+  runDashboard,
+  runUninstall,
+  showStatus,
+  startWorkflow,
+} from './lifecycle.mjs';
+import { providerCapabilitiesSummary } from './providers/index.mjs';
+
+function parseFlags(args) {
+  const flags = {};
+  const positionals = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      if (eq >= 0) {
+        flags[a.slice(2, eq)] = a.slice(eq + 1);
+      } else {
+        const key = a.slice(2);
+        const next = args[i + 1];
+        if (next && !next.startsWith('--') && ['preset', 'config', 'export', 'import', 'import-v3', 'project', 'target'].includes(key)) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else {
+      positionals.push(a);
+    }
+  }
+  return { flags, positionals };
+}
+
+function printHelp() {
+  console.log(`PhaseHerd v${packageVersion()} — Local-first multi-agent software development orchestrator
+
+Usage: phaseherd <command> [options]
+
+Commands:
+  init                      Initialize PhaseHerd in the current Git repository
+  doctor                    Validate OS, runtime, Git, Herdr, providers, auth, and models
+  configure                 Interactive setup, presets, export/import, or V3 config migration
+  start [--check|--new]     Run preflight (--check) or start the workflow controller
+  status                    Show current run stage, phase, quota, jobs, and commands
+  pause                     Queue a soft pause request for the active controller
+  resume                    Clear pause flag and resume the controller
+  retry <job-id>            Queue targeted retry for an idle, unaccepted job
+  recover <action> <target> Queue recovery action: retry | rebind | verify-retry | lead-consult
+  dashboard                 Launch the localhost-only management dashboard
+  update                    Show safe upgrade plan preserving config, DB, worktrees, checkpoints
+  uninstall                 Safely remove PhaseHerd metadata (never touches source code)
+  providers                 Print detected provider adapter capabilities (JSON)
+
+Options:
+  --project <dir>           Target project directory (defaults to current directory)
+  --preset <name>           recommended | codex-opencode | antigravity-opencode | claude-opencode | custom
+  --config <file>           Non-interactive JSON configuration file
+  --export <file>           Export sanitized project config without credentials
+  --import <file>           Import sanitized project config JSON
+  --import-v3 <team.json>   Migrate a legacy Herdr-Team V3 team.json safely
+  --json                    Machine-readable JSON output (supported by doctor)
+  --remove-config           Used with uninstall to delete .phaseherd/
+  --remove-state            Used with uninstall to delete external run state
+  --yes                     Confirm uninstall metadata removal
+  --version, -v             Print PhaseHerd version
+  --help, -h                Show this help
+`);
+}
+
+export async function main(argv = process.argv.slice(2)) {
+  const first = argv[0];
+  if (!first || first === '--help' || first === '-h' || first === 'help') {
+    printHelp();
+    return;
+  }
+  if (first === '--version' || first === '-v' || first === 'version') {
+    console.log(packageVersion());
+    return;
+  }
+
+  const { flags, positionals } = parseFlags(argv.slice(1));
+  const projectDir = path.resolve(flags.project || process.cwd());
+
+  switch (first) {
+    case 'init':
+      await initProject({
+        projectDir,
+        preset: typeof flags.preset === 'string' ? flags.preset : null,
+        configFile: typeof flags.config === 'string' ? flags.config : null,
+        nonInteractive: Boolean(flags['non-interactive']),
+      });
+      return;
+
+    case 'doctor': {
+      const report = await runDoctor({ projectDir, skipNetwork: Boolean(flags.offline) });
+      if (flags.json) console.log(JSON.stringify(report, null, 2));
+      else console.log(formatDoctorReport(report));
+      if (!report.ok) process.exitCode = 1;
+      return;
+    }
+
+    case 'configure':
+      await runConfigure({
+        projectDir,
+        configFile: typeof flags.config === 'string' ? flags.config : null,
+        preset: typeof flags.preset === 'string' ? flags.preset : null,
+        exportPath: typeof flags.export === 'string' ? flags.export : null,
+        importPath: typeof flags.import === 'string' ? flags.import : null,
+        importV3Path: typeof flags['import-v3'] === 'string' ? flags['import-v3'] : null,
+        nonInteractive: Boolean(flags['non-interactive']),
+      });
+      return;
+
+    case 'start':
+      await startWorkflow({
+        projectDir,
+        checkOnly: Boolean(flags.check),
+        resume: Boolean(flags.resume),
+        fresh: Boolean(flags.new),
+      });
+      return;
+
+    case 'status':
+      showStatus({ projectDir });
+      return;
+
+    case 'pause':
+      enqueueControl({ projectDir, action: 'pause' });
+      return;
+
+    case 'resume':
+      if (flags.queue) {
+        enqueueControl({ projectDir, action: 'resume' });
+      } else {
+        await startWorkflow({ projectDir, resume: true });
+      }
+      return;
+
+    case 'retry': {
+      const jobId = positionals[0] || flags.target;
+      if (!jobId) throw Error('Usage: phaseherd retry <job-id>');
+      enqueueControl({ projectDir, action: 'retry', target: jobId });
+      return;
+    }
+
+    case 'recover': {
+      const action = positionals[0];
+      const target = positionals[1] || null;
+      if (!action) throw Error('Usage: phaseherd recover <retry|rebind|verify-retry|lead-consult> [target]');
+      enqueueControl({ projectDir, action, target });
+      return;
+    }
+
+    case 'dashboard':
+      await runDashboard({ projectDir });
+      return;
+
+    case 'update':
+      console.log(JSON.stringify(planUpgrade({ projectDir }), null, 2));
+      return;
+
+    case 'uninstall':
+      await runUninstall({
+        projectDir,
+        removeConfig: Boolean(flags['remove-config']),
+        removeState: Boolean(flags['remove-state']),
+        yes: Boolean(flags.yes),
+      });
+      return;
+
+    case 'providers':
+      console.log(JSON.stringify(providerCapabilitiesSummary(), null, 2));
+      return;
+
+    default:
+      throw Error(`Unknown command '${first}'. Run 'phaseherd --help' for usage.`);
+  }
+}
