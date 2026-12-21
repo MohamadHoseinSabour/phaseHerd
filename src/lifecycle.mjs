@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { PACKAGE_ROOT, acquireRunLocks, atomicWrite, git, gitSoft, head, must, normalizePathCmp, packageVersion, readJson, win } from './core.mjs';
 import { detectSuggestedChecks } from './detect-checks.mjs';
+import { formatRoleTable } from './ui.mjs';
 import {
   PROJECT_CONFIG_DIR,
   configUsesProvider,
@@ -123,7 +124,9 @@ export async function preflightCheck(projectDir, cfg, profiles = loadProfiles())
   for (const adv of gate.advisories || []) console.log(`NOTE: ${adv}`);
   for (const w of validation.warnings) console.log(`WARNING: ${w}`);
 
-  console.log(`Preflight OK: baseline ${baseline.slice(0, 12)} | preset=${cfg.preset} | policy=${cfg.quota.policy}. No workspace created by --check.`);
+  console.log('\nActive role configuration:\n');
+  console.log(formatRoleTable(cfg));
+  console.log(`\nPreflight OK: baseline ${baseline.slice(0, 12)} | preset=${cfg.preset} | policy=${cfg.quota.policy}. No workspace created by --check.`);
   return baseline;
 }
 

@@ -9,6 +9,7 @@ import { loadProfiles, loadProjectConfig, projectConfigPath, resolveRoleProfile,
 import { detectLegacyRuns, globalStateRoot, listActiveControllers } from './store.mjs';
 import { detectOptionalCodeMemoryTools } from './memory.mjs';
 import { detectSuggestedChecks } from './detect-checks.mjs';
+import { formatRoleTable } from './ui.mjs';
 
 export const STATUS = {
   READY: 'Ready',
@@ -315,6 +316,7 @@ export async function runDoctor({ projectDir = process.cwd(), env = process.env,
     installedPrimary,
     authenticatedPrimary,
     freeModels,
+    roleTable: fs.existsSync(cfgPath) ? formatRoleTable(loadProjectConfig(projectDir)) : null,
     checks,
   };
 }
@@ -326,6 +328,11 @@ export function formatDoctorReport(report) {
   for (const c of report.checks) {
     lines.push(`[${c.status}] ${c.name}: ${c.detail}`);
     if (c.remediation) lines.push(`    -> ${c.remediation}`);
+  }
+  if (report.roleTable) {
+    lines.push('');
+    lines.push('Configured Roles:');
+    lines.push(report.roleTable);
   }
   lines.push('');
   lines.push(

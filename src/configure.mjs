@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline/promises';
-import { stdin as input, stdout as output } from 'node:process';
+import { stdin as input } from 'node:process';
 import { atomicWrite, expandHome, readJson } from './core.mjs';
 import {
   createDefaultConfig,
@@ -19,6 +18,7 @@ import { getProvider, listPrimaryProviders } from './providers/index.mjs';
 import { PREFERRED_FREE_MODEL } from './providers/opencode.mjs';
 import { buildPresetRoles, describePreset, recommendAvailablePresets, ROLE_IDS } from './presets.mjs';
 import { detectSuggestedChecks } from './detect-checks.mjs';
+import { formatRoleTable, promptText, selectMenu } from './ui.mjs';
 
 function detectInstalledMap(env = process.env) {
   const map = {};
@@ -34,25 +34,120 @@ function discoverCodexProfiles(profilesObj) {
       found.push(k.slice('codex:'.length));
     }
   }
-  const g1 = expandHome('~/.codex-accounts/gpt-01');
-  const g2 = expandHome('~/.codex-accounts/gpt-02');
-  if (fs.existsSync(g1) && !found.includes('gpt-01')) found.push('gpt-01');
-  if (fs.existsSync(g2) && !found.includes('gpt-02')) found.push('gpt-02');
+  for (const name of ['gpt-01', 'gpt-02']) {
+    const dir = expandHome(`~/.codex-accounts/${name}`);
+    if (fs.existsSync(dir) && !found.includes(name)) found.push(name);
+  }
   return found;
 }
 
-async function askChoice(rl, title, options, defaultIdx = 0) {
-  console.log(`\n${title}`);
-  options.forEach((o, idx) => {
-    const marker = idx === defaultIdx ? ' (default)' : '';
-    console.log(`  ${idx + 1}. ${o.label}${marker}`);
-  });
-  const ans = (await rl.question(`Select [1-${options.length}] (Enter for ${defaultIdx + 1}): `)).trim();
-  if (!ans) return options[defaultIdx].value;
-  const num = Number(ans);
-  if (Number.isInteger(num) && num >= 1 && num <= options.length) return options[num - 1].value;
-  const exact = options.find((o) => o.value === ans);
-  return exact ? exact.value : options[defaultIdx].value;
+async function pickModelForProvider(adapter, currentModel, env = process.env) {
+  const opts = [{ value: '__default__', label: 'provider-default (use CLI configured default)' }];
+  if (adapter.capabilities.modelsList) {
+    console.log(`Fetching available models for ${adapter.displayName}...`);
+    const list = adapter.listModels({}, env, { timeout: 30000 });
+    for (const m of list.models || []) {
+      opts.push({
+        value: m.id,
+        label: `${m.id}${m.label && m.label !== m.id ? `  — ${m.label}` : ''}`,
+      });
+    }
+  }
+  opts.push({ value: '__custom__', label: 'Enter custom model ID manually...' });
+  const defIdx = Math.max(0, opts.findIndex((o) => o.value === (currentModel || '__default__')));
+  const picked = await selectMenu(`Select model for ${adapter.displayName}:`, opts, defIdx);
+  if (picked === '__default__') return null;
+  if (picked === '__custom__') {
+    const custom = await promptText('Custom model ID (blank for provider-default)', currentModel || '');
+    return custom || null;
+  }
+  return picked;
+}
+
+async function editPrimaryRole(roleId, current, installedPrimaryIds, profiles, env) {
+  const providerId = await selectMenu(
+    `Provider for '${roleId}':`,
+    installedPrimaryIds.map((id) => ({ value: id, label: getProvider(id).displayName })),
+    Math.max(0, installedPrimaryIds.indexOf(current?.provider))
+  );
+  const adapter = getProvider(providerId);
+
+  let profile = current?.provider === providerId ? (current?.profile || 'default') : 'default';
+  if (adapter.capabilities.profileIsolation) {
+    profile = await promptText(`Profile name for '${roleId}' (${adapter.displayName})`, profile);
+    if (profile !== 'default' && !profiles.profiles[`${providerId}:${profile}`]) {
+      const dirAns = await promptText(`CODEX_HOME path for profile '${profile}' (leave blank for default)`, '');
+      if (dirAns) profiles.profiles[`${providerId}:${profile}`] = { codexHome: expandHome(dirAns) };
+    }
+  }
+
+  const model = await pickModelForProvider(adapter, current?.provider === providerId ? current?.model : null, env);
+
+  const effortOpts = [
+    { value: 'provider-default', label: 'provider-default' },
+    ...adapter.capabilities.supportedEfforts.map((e) => ({ value: e, label: e })),
+  ];
+  const curEff = current?.provider === providerId ? (current?.effort || 'provider-default') : 'provider-default';
+  const effort = await selectMenu(
+    `Reasoning effort for '${roleId}' (${adapter.displayName}):`,
+    effortOpts,
+    Math.max(0, effortOpts.findIndex((o) => o.value === curEff))
+  );
+
+  return { provider: providerId, profile, model, effort };
+}
+
+async function editWorkerProfile(existing, freeModels) {
+  const id = existing?.id || (await promptText('Worker profile ID (e.g. fast, standard, deep)', 'standard'));
+  let model = existing?.model || PREFERRED_FREE_MODEL;
+  let modelInfo = null;
+  if (freeModels.length) {
+    const opts = freeModels.map((m) => ({
+      value: m.id,
+      label: `${m.id}${m.variants?.length ? `  (variants: ${m.variants.join(', ')})` : '  (provider-default)'}${m.status === 'beta' ? ' [beta]' : ''}`,
+    }));
+    model = await selectMenu(
+      `Free OpenCode model for worker profile '${id}':`,
+      opts,
+      Math.max(0, opts.findIndex((o) => o.value === model))
+    );
+    modelInfo = freeModels.find((m) => m.id === model) || null;
+  } else {
+    model = await promptText(`Explicit free OpenCode model ID for '${id}'`, model);
+  }
+
+  const mode = await selectMenu(
+    `Execution mode for worker profile '${id}':`,
+    [
+      { value: 'headless', label: 'headless (opencode run — unlocks real --variant effort, more resilient)' },
+      { value: 'tui', label: 'tui (interactive Herdr pane — visible terminal, uses provider-default variant)' },
+    ],
+    existing?.mode === 'tui' ? 1 : 0
+  );
+
+  let variant = null;
+  if (mode === 'headless') {
+    const variants = modelInfo?.variants?.length ? modelInfo.variants : ['low', 'medium', 'high', 'max'];
+    const vOpts = [
+      { value: '__default__', label: 'provider-default' },
+      ...variants.map((v) => ({ value: v, label: v })),
+    ];
+    const picked = await selectMenu(
+      `Reasoning variant for '${id}' (${model}):`,
+      vOpts,
+      Math.max(0, vOpts.findIndex((o) => o.value === (existing?.variant || '__default__')))
+    );
+    variant = picked === '__default__' ? null : picked;
+  }
+
+  return {
+    id,
+    provider: 'opencode',
+    model,
+    effort: variant || 'provider-default',
+    variant,
+    mode,
+  };
 }
 
 export async function runConfigure({
@@ -65,7 +160,6 @@ export async function runConfigure({
   nonInteractive = false,
   env = process.env,
 } = {}) {
-  // Export sanitized config (no credentials)
   if (exportPath) {
     const cfg = loadProjectConfig(projectDir);
     const sanitized = exportSanitizedConfig(cfg);
@@ -74,7 +168,6 @@ export async function runConfigure({
     return sanitized;
   }
 
-  // Import V3 team.json safely without overwriting existing credentials
   if (importV3Path) {
     const v3 = readJson(path.resolve(importV3Path));
     const { config, suggestedProfiles } = migrateV3TeamJson(v3);
@@ -86,18 +179,18 @@ export async function runConfigure({
     }
     saveProfiles(profiles);
     console.log(`Migrated V3 configuration to ${projectConfigPath(projectDir)}`);
-    console.log(`Profile references registered in ${profilesPath()} (no raw tokens stored).`);
+    console.log('\n' + formatRoleTable(config));
     for (const w of validation.warnings) console.log(`WARNING: ${w}`);
     return config;
   }
 
-  // Import / non-interactive config file mode
   const fileSrc = importPath || configFile;
   if (fileSrc) {
     const incoming = readJson(path.resolve(fileSrc));
     const validation = validateConfig(incoming);
     saveProjectConfig(projectDir, incoming);
     console.log(`Validated and saved configuration to ${projectConfigPath(projectDir)}`);
+    console.log('\n' + formatRoleTable(incoming));
     for (const w of validation.warnings) console.log(`WARNING: ${w}`);
     return incoming;
   }
@@ -107,15 +200,13 @@ export async function runConfigure({
   const codexProfiles = discoverCodexProfiles(profiles);
   const availablePresets = recommendAvailablePresets({ installedProviders: installed, codexProfiles });
 
-  // Direct preset non-interactive setup
+  // Non-interactive preset mode
   if (preset || nonInteractive) {
     const chosenPreset = preset || availablePresets[0] || 'codex-opencode';
     const oc = getProvider('opencode');
     const catalog = installed.opencode ? oc.listModels({}, env, { freeOnly: true, timeout: 45000 }) : { models: [] };
     const freeIds = (catalog.models || []).map((m) => m.id);
-    const workerModel = freeIds.includes(PREFERRED_FREE_MODEL)
-      ? PREFERRED_FREE_MODEL
-      : (freeIds[0] || PREFERRED_FREE_MODEL);
+    const workerModel = freeIds.includes(PREFERRED_FREE_MODEL) ? PREFERRED_FREE_MODEL : (freeIds[0] || PREFERRED_FREE_MODEL);
     const info = describePreset(chosenPreset);
     const chosenSingle = codexProfiles[0] || 'default';
     const roles = buildPresetRoles(chosenPreset, {
@@ -144,152 +235,176 @@ export async function runConfigure({
     const validation = validateConfig(cfg, { profiles });
     saveProjectConfig(projectDir, cfg);
     console.log(`Configured preset '${chosenPreset}' at ${projectConfigPath(projectDir)}`);
-    console.log(`Worker model: ${workerModel}${freeIds.length && !freeIds.includes(PREFERRED_FREE_MODEL) ? ' (preferred model unavailable; selected explicitly free alternative)' : ''}`);
+    console.log('\n' + formatRoleTable(cfg));
     for (const w of validation.warnings) console.log(`WARNING: ${w}`);
     return cfg;
   }
 
-  // Interactive wizard
+  // Interactive visual terminal configurator
   if (!input.isTTY) {
     throw Error('Interactive configuration requires a TTY. Use --preset <name> or --config <file.json>.');
   }
-  const rl = readline.createInterface({ input, output });
-  try {
-    console.log('\nPhaseHerd Interactive Configuration');
-    console.log('===================================');
-    const installedPrimaryIds = listPrimaryProviders().filter((p) => installed[p.id]).map((p) => p.id);
-    if (!installedPrimaryIds.length) {
-      throw Error('No primary provider CLI detected (codex, agy, or claude). Install at least one first and run: phaseherd doctor');
-    }
-    if (!installed.opencode) {
-      throw Error('OpenCode CLI not detected. Install OpenCode first and run: phaseherd doctor');
-    }
 
-    const oc = getProvider('opencode');
-    console.log('Checking available free OpenCode models...');
-    const catalog = oc.listModels({}, env, { freeOnly: true, timeout: 45000 });
-    const freeModels = catalog.models || [];
-    if (!freeModels.length) {
-      console.log('Warning: Could not fetch free OpenCode models right now; using preferred model ID until validated.');
-    }
+  console.log('\nPhaseHerd Interactive Configuration');
+  console.log('===================================');
+  const installedPrimaryIds = listPrimaryProviders().filter((p) => installed[p.id]).map((p) => p.id);
+  if (!installedPrimaryIds.length) {
+    throw Error('No primary provider CLI detected (codex, agy, or claude). Install at least one first and run: phaseherd doctor');
+  }
+  if (!installed.opencode) {
+    throw Error('OpenCode CLI not detected. Install OpenCode first and run: phaseherd doctor');
+  }
 
-    const presetOptions = (availablePresets.length ? availablePresets : ['custom']).map((id) => {
-      const d = describePreset(id);
-      return { value: id, label: `${d.name}` };
+  const oc = getProvider('opencode');
+  console.log('Loading available free OpenCode models...');
+  const catalog = oc.listModels({}, env, { freeOnly: true, timeout: 45000 });
+  const freeModels = catalog.models || [];
+  if (!freeModels.length) {
+    console.log('Warning: Could not fetch free OpenCode models right now.');
+  }
+
+  const existingCfg = fs.existsSync(projectConfigPath(projectDir)) ? loadProjectConfig(projectDir) : null;
+  const presetOptions = (availablePresets.length ? availablePresets : ['custom']).map((id) => ({
+    value: id,
+    label: describePreset(id).name,
+  }));
+  if (existingCfg) {
+    presetOptions.unshift({ value: '__keep__', label: `Keep current config (preset: ${existingCfg.preset}) and customize` });
+  }
+  const chosenPreset = await selectMenu('Choose a starting preset:', presetOptions, 0);
+
+  let cfg;
+  if (chosenPreset === '__keep__' && existingCfg) {
+    cfg = JSON.parse(JSON.stringify(existingCfg));
+  } else {
+    const defaultWorkerModel = freeModels.some((m) => m.id === PREFERRED_FREE_MODEL)
+      ? PREFERRED_FREE_MODEL
+      : (freeModels[0]?.id || PREFERRED_FREE_MODEL);
+    const basePreset = chosenPreset === 'custom' ? (availablePresets[0] || 'codex-opencode') : chosenPreset;
+    const chosenSingle = codexProfiles[0] || 'default';
+    const roles = buildPresetRoles(basePreset, {
+      workerModel: defaultWorkerModel,
+      codexLeadProfile: codexProfiles.includes('gpt-01') ? 'gpt-01' : 'default',
+      codexReviewerProfile: codexProfiles.includes('gpt-02') ? 'gpt-02' : 'default',
+      codexSingleProfile: chosenSingle,
     });
-    const chosenPreset = await askChoice(rl, 'Choose a configuration preset:', presetOptions, 0);
-
-    let workerModel = PREFERRED_FREE_MODEL;
-    if (freeModels.length) {
-      const hasPref = freeModels.some((m) => m.id === PREFERRED_FREE_MODEL);
-      if (!hasPref) {
-        console.log(`\nNote: Preferred model '${PREFERRED_FREE_MODEL}' is NOT currently in the free catalog.`);
-      }
-      const defIdx = Math.max(0, freeModels.findIndex((m) => m.id === PREFERRED_FREE_MODEL));
-      workerModel = await askChoice(
-        rl,
-        'Choose an explicitly free OpenCode model for Workers:',
-        freeModels.map((m) => ({
-          value: m.id,
-          label: `${m.id}${m.variants?.length ? ` (variants: ${m.variants.join(', ')})` : ' (provider-default)'}${m.status === 'beta' ? ' [beta]' : ''}`,
-        })),
-        defIdx
-      );
-    }
-
-    let roles;
-    let quotaPolicy = describePreset(chosenPreset)?.defaultQuotaPolicy || 'conservative';
-
-    if (chosenPreset !== 'custom') {
-      roles = buildPresetRoles(chosenPreset, {
-        workerModel,
-        codexLeadProfile: codexProfiles.includes('gpt-01') ? 'gpt-01' : 'default',
-        codexReviewerProfile: codexProfiles.includes('gpt-02') ? 'gpt-02' : 'default',
-        codexSingleProfile: codexProfiles[0] || 'default',
-      });
-    } else {
-      roles = {};
-      for (const roleId of ROLE_IDS) {
-        if (roleId === 'worker') {
-          roles.worker = { provider: 'opencode', profile: 'default', model: workerModel, effort: 'provider-default' };
-          continue;
+    cfg = createDefaultConfig({
+      preset: chosenPreset,
+      roles,
+      workerModel: defaultWorkerModel,
+      quotaPolicy: describePreset(basePreset)?.defaultQuotaPolicy || 'conservative',
+    });
+    if (basePreset === 'recommended' || (basePreset === 'codex-opencode' && chosenSingle !== 'default')) {
+      for (const name of ['gpt-01', 'gpt-02']) {
+        const dir = expandHome(`~/.codex-accounts/${name}`);
+        if (fs.existsSync(dir) && !profiles.profiles[`codex:${name}`]) {
+          profiles.profiles[`codex:${name}`] = { codexHome: dir };
         }
-        const providerId = await askChoice(
-          rl,
-          `Select provider for role '${roleId}':`,
-          installedPrimaryIds.map((id) => ({ value: id, label: getProvider(id).displayName })),
-          0
-        );
-        const adapter = getProvider(providerId);
-        let profile = 'default';
-        if (adapter.capabilities.profileIsolation) {
-          const ans = (await rl.question(`  Profile name for ${roleId} (Enter for 'default'): `)).trim();
-          profile = ans || 'default';
-          if (profile !== 'default' && !profiles.profiles[`${providerId}:${profile}`]) {
-            const dirAns = (await rl.question(`  CODEX_HOME path for profile '${profile}' (leave blank for default): `)).trim();
-            if (dirAns) {
-              profiles.profiles[`${providerId}:${profile}`] = { codexHome: expandHome(dirAns) };
-            }
-          }
-        }
-        const effortOpts = [
-          { value: 'provider-default', label: 'provider-default' },
-          ...adapter.capabilities.supportedEfforts.map((e) => ({ value: e, label: e })),
-        ];
-        const defEffort = roleId === 'supervisor' ? 'low' : roleId === 'strategist' ? 'medium' : 'high';
-        const defIdx = Math.max(0, effortOpts.findIndex((x) => x.value === defEffort));
-        const effort = await askChoice(rl, `Select reasoning effort for '${roleId}' (${adapter.displayName}):`, effortOpts, defIdx);
-        roles[roleId] = { provider: providerId, profile, model: null, effort };
       }
-      const hasNoQuota = ROLE_IDS.filter((r) => r !== 'worker').some((r) => !getProvider(roles[r].provider).capabilities.quotaTelemetry);
-      quotaPolicy = await askChoice(
-        rl,
-        'Choose quota protection policy:',
-        [
-          { value: 'strict', label: 'Strict (blocks dispatch if percentage quota telemetry is unavailable)' },
-          { value: 'conservative', label: 'Conservative (5%/8% where measurable; bounded retries where unsupported)' },
-        ],
-        hasNoQuota ? 1 : 0
-      );
     }
+  }
 
-    const reportLanguage = await askChoice(
-      rl,
-      'Choose final report & dashboard language:',
+  // Visual role-by-role customization loop (works for BOTH presets and custom!)
+  let editing = chosenPreset === 'custom';
+  if (!editing) {
+    console.log('\nCurrent role assignments:\n');
+    console.log(formatRoleTable(cfg));
+    const customize = await selectMenu(
+      'Would you like to customize any role, model, reasoning effort, or worker mode?',
       [
-        { value: 'en', label: 'English (LTR)' },
-        { value: 'fa', label: 'Persian / فارسی (RTL)' },
+        { value: 'no', label: 'Keep these settings and continue' },
+        { value: 'yes', label: 'Customize roles / models / reasoning efforts visually' },
       ],
       0
     );
+    editing = customize === 'yes';
+  }
 
-    const cfg = createDefaultConfig({ preset: chosenPreset, roles, workerModel, quotaPolicy, reportLanguage });
-    const suggestions = detectSuggestedChecks(projectDir);
-    if (suggestions.length) {
-      const pick = await askChoice(
-        rl,
-        'Detected candidate verification commands (optional — select whether to enable):',
-        [
-          { value: 'none', label: 'Keep empty for now (configure manually later)' },
-          { value: 'all', label: `Enable detected: ${suggestions.map((s) => s.label).join(', ')}` },
-        ],
-        0
-      );
-      if (pick === 'all') {
-        cfg.verificationCommands = suggestions.map((s) => s.command);
+  while (editing) {
+    console.log('\nCurrent role assignments:\n');
+    console.log(formatRoleTable(cfg));
+    const menuItems = [
+      ...ROLE_IDS.filter((r) => r !== 'worker').map((r) => ({
+        value: `role:${r}`,
+        label: `Edit ${r}  (${cfg.roles[r].provider} / ${cfg.roles[r].model || 'provider-default'} / ${cfg.roles[r].effort})`,
+      })),
+      ...cfg.workerProfiles.map((wp, idx) => ({
+        value: `wp:${idx}`,
+        label: `Edit worker:${wp.id}  (${wp.model} / ${wp.variant || 'provider-default'} / ${wp.mode || 'tui'})`,
+      })),
+      ...(cfg.workerProfiles.length < cfg.maxWorkers
+        ? [{ value: 'wp:add', label: '+ Add another OpenCode free worker profile (e.g. fast/deep)' }]
+        : []),
+      { value: 'done', label: 'Done editing — continue' },
+    ];
+    const action = await selectMenu('Select an item to edit:', menuItems, menuItems.length - 1);
+    if (action === 'done') break;
+    if (action.startsWith('role:')) {
+      const roleId = action.slice(5);
+      cfg.roles[roleId] = await editPrimaryRole(roleId, cfg.roles[roleId], installedPrimaryIds, profiles, env);
+      cfg.preset = 'custom';
+    } else if (action === 'wp:add') {
+      const newWp = await editWorkerProfile(null, freeModels);
+      if (!cfg.workerProfiles.some((x) => x.id === newWp.id)) {
+        cfg.workerProfiles.push(newWp);
+      } else {
+        console.log(`Worker profile '${newWp.id}' already exists; choose a different ID.`);
+      }
+    } else if (action.startsWith('wp:')) {
+      const idx = Number(action.slice(3));
+      cfg.workerProfiles[idx] = await editWorkerProfile(cfg.workerProfiles[idx], freeModels);
+      if (idx === 0) {
+        cfg.roles.worker = {
+          provider: 'opencode',
+          profile: 'default',
+          model: cfg.workerProfiles[0].model,
+          effort: cfg.workerProfiles[0].variant || 'provider-default',
+        };
       }
     }
-    const validation = validateConfig(cfg, { profiles });
-    saveProfiles(profiles);
-    saveProjectConfig(projectDir, cfg);
-    console.log(`\nSaved configuration to ${projectConfigPath(projectDir)}`);
-    console.log(`Profile registry: ${profilesPath()} (no raw tokens stored)`);
-    for (const w of validation.warnings) console.log(`WARNING: ${w}`);
-    if (Object.values(cfg.roles).some((r) => r.provider === 'antigravity')) {
-      console.log('\nAction required for Antigravity: verify "Use AI Credits" is OFF via /config in agy, then set quota.agyCreditsDisabledConfirmed=true in .phaseherd/config.json.');
-    }
-    return cfg;
-  } finally {
-    rl.close();
   }
+
+  const hasNoQuota = ROLE_IDS.filter((r) => r !== 'worker').some((r) => !getProvider(cfg.roles[r].provider).capabilities.quotaTelemetry);
+  cfg.quota.policy = await selectMenu(
+    'Choose quota protection policy:',
+    [
+      { value: 'strict', label: 'strict (blocks dispatch if percentage quota telemetry is unavailable)' },
+      { value: 'conservative', label: 'conservative (5%/8% where measurable; bounded retries where unsupported)' },
+    ],
+    hasNoQuota || cfg.quota.policy === 'conservative' ? 1 : 0
+  );
+
+  cfg.reportLanguage = await selectMenu(
+    'Choose dashboard & final report language:',
+    [
+      { value: 'fa', label: 'Persian / فارسی (RTL)' },
+      { value: 'en', label: 'English (LTR)' },
+    ],
+    cfg.reportLanguage === 'en' ? 1 : 0
+  );
+
+  const suggestions = detectSuggestedChecks(projectDir);
+  if (suggestions.length && (!cfg.verificationCommands || cfg.verificationCommands.length === 0)) {
+    const pick = await selectMenu(
+      'Detected candidate verification commands (optional):',
+      [
+        { value: 'none', label: 'Keep empty for now (configure manually later)' },
+        { value: 'all', label: `Enable detected: ${suggestions.map((s) => s.label).join(', ')}` },
+      ],
+      0
+    );
+    if (pick === 'all') cfg.verificationCommands = suggestions.map((s) => s.command);
+  }
+
+  const validation = validateConfig(cfg, { profiles });
+  saveProfiles(profiles);
+  saveProjectConfig(projectDir, cfg);
+  console.log(`\nSaved configuration to ${projectConfigPath(projectDir)}`);
+  console.log('\n' + formatRoleTable(cfg));
+  console.log(`\nProfile registry: ${profilesPath()} (no raw tokens stored)`);
+  for (const w of validation.warnings) console.log(`WARNING: ${w}`);
+  if (Object.values(cfg.roles).some((r) => r.provider === 'antigravity')) {
+    console.log('\nAction required for Antigravity: verify "Use AI Credits" is OFF via /config in agy, then set quota.agyCreditsDisabledConfirmed=true in .phaseherd/config.json.');
+  }
+  return cfg;
 }

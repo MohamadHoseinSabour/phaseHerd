@@ -9,6 +9,7 @@ import { detectSuggestedChecks } from '../src/detect-checks.mjs';
 import { indexCodebase, refreshMemoryIncremental } from '../src/memory.mjs';
 import { getProvider } from '../src/providers/index.mjs';
 import { Store } from '../src/store.mjs';
+import { formatRoleTable } from '../src/ui.mjs';
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'phaseherd-impr-'));
 try {
@@ -131,6 +132,14 @@ try {
   assert.equal(db.pending()[0].id, cmdId);
   assert.equal(db.pending()[0].action, 'escalate-task');
   db.close();
+
+  // 8. Visual role summary table renders all roles and worker modes
+  const tbl = formatRoleTable(createDefaultConfig({ preset: 'recommended' }));
+  assert.ok(tbl.includes('lead') && tbl.includes('reviewer') && tbl.includes('worker:standard') && tbl.includes('headless') === false);
+  const hlCfg = createDefaultConfig({ preset: 'recommended' });
+  hlCfg.workerProfiles[0].mode = 'headless';
+  hlCfg.workerProfiles[0].variant = 'high';
+  assert.ok(formatRoleTable(hlCfg).includes('headless') && formatRoleTable(hlCfg).includes('high'));
 
   console.log('PASS improvements: per-account locks, Fast Fix, headless OpenCode --variant, check detection, incremental code memory, session resume, escalate-task');
 } finally {
