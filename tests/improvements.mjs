@@ -31,21 +31,22 @@ try {
   const relC = acquireRunLocks(globalRoot, projC, ['codex:acc1'], 'C');
   relC();
 
-  // 2. Fast Fix planner
+  // 2. Fast Fix planner (requires confirmed scopeComplete: true)
   const cfg = createDefaultConfig({ preset: 'codex-opencode' });
-  const fast = buildFastFixPlan([{ message: 'Fix typo', scope: ['src/app.js'] }], cfg, 2);
+  const fast = buildFastFixPlan([{ message: 'Fix typo', scope: ['src/app.js'], scopeComplete: true }], cfg, 2);
   assert.ok(fast);
   assert.equal(fast.workerCount, 1);
   assert.deepEqual(fast.tasks[0].scope, ['src/app.js']);
   assert.equal(fast.tasks[0].fastFix, true);
-  // Plain string findings or >2 or protected paths fall back to null (full PLAN)
+  // Missing scopeComplete, plain string findings, >2, or protected paths fall back to null (full PLAN)
+  assert.equal(buildFastFixPlan([{ message: 'Fix typo', scope: ['src/app.js'] }], cfg, 2), null);
   assert.equal(buildFastFixPlan(['Fix typo'], cfg, 2), null);
   assert.equal(buildFastFixPlan([
-    { message: '1', scope: ['a.js'] },
-    { message: '2', scope: ['b.js'] },
-    { message: '3', scope: ['c.js'] },
+    { message: '1', scope: ['a.js'], scopeComplete: true },
+    { message: '2', scope: ['b.js'], scopeComplete: true },
+    { message: '3', scope: ['c.js'], scopeComplete: true },
   ], cfg, 2), null);
-  assert.equal(buildFastFixPlan([{ message: 'bad', scope: ['.phaseherd/config.json'] }], cfg, 2), null);
+  assert.equal(buildFastFixPlan([{ message: 'bad', scope: ['.phaseherd/config.json'], scopeComplete: true }], cfg, 2), null);
 
   // 3. Headless OpenCode mode & variant support
   const oc = getProvider('opencode');

@@ -45,3 +45,40 @@ phaseherd status
 ## Legacy V2 / V3 Runs
 
 PhaseHerd never overwrites or mutates `Herdr-Team` (V2) or `.herdr-team-v3` (V3) runs in place. Finish or archive legacy run pointers before starting a new PhaseHerd run in the same repository.
+
+## Replan Blocked Scopes (`v1.0.1`)
+
+When a task objective genuinely requires files outside its assigned scope (or a missing dependency), retrying the unchanged task or escalating to a different worker cannot authorize those edits. Use:
+
+```powershell
+phaseherd recover replan-task <exact-blocked-worker-job-id>
+```
+
+What happens:
+1. The controller waits for running workers to finish/stop and integrates any work that already passed validation.
+2. It records a SQLite checkpoint (`before-scope-replan-<phase>-r<rev>-n<num>`) and snapshots unfinished tasks with their branch, HEAD commit, scope, issue, and report path.
+3. It dispatches a Strategist `RECOVERY_PLAN` job from the exact current candidate SHA.
+4. The recovery plan must map every unfinished old task to valid new task IDs via `coverage` and pass normal scope, protected-path overlap, profile, and DAG dependency checks.
+5. Unaccepted old jobs (and unaccepted auxiliary supervise/advice jobs) are marked `superseded` (never deleted). New task IDs include `-replan<N>-`.
+6. Clean divergent worker branches are preserved at their original refs using a durable `baseSwitch` intent before switching to a new candidate-based branch. Dirty or unexpected branches are never reset or cleaned.
+7. Dispatched recovery workers receive read-only `recoveryEvidence` pointing to preserved commits (`git show`) and must bring only valid scoped content into NEW commits carrying current job trailers.
+
+For future equivalent scope or dependency blockers, the Strategist can return `REPLAN` automatically (bounded by `maxScopeReplansPerPhase`, default `2`). Protected-path violations, permission prompts, quota exhaustion, and external environment blockers (such as missing Docker, PostgreSQL, or font licenses) are NOT auto-replanned.
+
+## Direct Lead Consultation
+
+When `leadDirectConsult` is enabled (default `true`), a verified focused Tech Lead receives one bounded read-only consultation window (default `20` minutes) per working turn. Lead Idle Guard notices are recorded in `leadAttention` separately from `paused` / `projectBlocker` so they do not mask the real project status. Explicit `phaseherd recover lead-consult` remains supported, and quota / manual-pause guards always take precedence.
+
+## Upgrading from `v1.0.0` Without Losing State
+
+1. Pause the running controller safely: `phaseherd pause`, wait for agents to become idle, then stop only the controller process (`Ctrl+C`). Do NOT close Herdr or delete locks/worktrees.
+2. Install `v1.0.1` alongside `v1.0.0` using `install/install.ps1 -Version 1.0.1 -SkipInit -SkipDoctor` (Windows) or `install/install.sh --version 1.0.1 --skip-init --skip-doctor` (POSIX). Existing configs, `profiles.json`, SQLite DBs, worktrees, and checkpoints live outside the versioned install directory and remain untouched.
+3. Verify the version: `phaseherd --version` (expects `1.0.1`).
+4. Inspect state: `phaseherd status`. If an older task is still blocked by a legacy `MANUAL` decision on a scope conflict, queue `phaseherd recover replan-task <job-id>`.
+5. Resume the exact existing run: `phaseherd resume` (do NOT run `start --new`). On startup under the run lock, the controller creates a `before-kit-upgrade-<seq>` SQLite backup, updates `s.kit` and `manifest.json`, clears legacy `Lead outside authorized job:` pause strings, and continues from the current checkpoint.
+
+> **Downgrade warning**: After a run enters `RECOVERY_PLAN` or records replan history, `v1.0.0` does not understand the `RECOVERY_PLAN` stage. Do not downgrade an active replanned run back to `v1.0.0`.
+
+## UTF-8 & Terminal Rendering Notes
+
+PhaseHerd performs all JSON, SQLite, job/report, and CLI serialization in UTF-8 (and strips UTF-8 BOM on input). On Windows PowerShell 5.1, piped native stdout uses `[Console]::OutputEncoding`, which defaults to the OEM code page; run `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` in PowerShell if Persian characters appear garbled. Persian BiDi shaping inside Herdr grid panes depends on Herdr itself (`ui.pane_transforms = ["bidi"]`, not supported in Herdr 0.9.5). Use `phaseherd dashboard` (`"reportLanguage": "fa"`) and `final-report.html` for properly shaped RTL Persian output.

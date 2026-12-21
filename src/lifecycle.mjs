@@ -30,6 +30,7 @@ import { initialAgents, projection } from './provision.mjs';
 import { engine } from './engine.mjs';
 import { runConfigure } from './configure.mjs';
 import { dashboard } from './dashboard.mjs';
+import { classifyBlocker, summarizeRunStatus } from './recovery.mjs';
 
 export function openCurrentStore(projectDir) {
   const pointer = currentPointerPath(projectDir);
@@ -169,6 +170,14 @@ export async function startWorkflow({ projectDir = process.cwd(), checkOnly = fa
           JSON.stringify(s.protectedPaths) === JSON.stringify(cfg.protectedPaths),
         'Worker profiles, maxWorkers, or protectedPaths changed mid-run. Restore original values or start a new run after completion.'
       );
+      // Update versioned role/script paths only under the controller lock, preserving DB, branches, and checkpoints.
+      if (s.kit && normalizePathCmp(s.kit) !== normalizePathCmp(PACKAGE_ROOT)) {
+        db.backup(`before-kit-upgrade-${s.seq || 0}`);
+        const previous = s.kit;
+        s.kit = PACKAGE_ROOT;
+        db.save(s, 'kit-upgraded', { previous, kit: s.kit });
+        projection(s);
+      }
       if (resume) {
         s.manualPause = false;
         db.save(s, 'explicit-resume');
@@ -240,10 +249,14 @@ export function showStatus({ projectDir = process.cwd() } = {}) {
     console.log(JSON.stringify({
       runId: s.runId,
       stage: s.stage,
+      status: summarizeRunStatus(s),
       phase: s.roadmap?.[s.phaseIndex] || null,
       approved: s.phases,
       paused: s.paused,
       manualPause: s.manualPause,
+      leadAttention: s.leadAttention || null,
+      replan: s.replanRequest || s.replan || null,
+      scopeReplans: (s.replanHistory || []).map((h) => ({ phase: h.phase, number: h.number, target: h.target, source: h.source, planJob: h.planJob })),
       quota: s.quota,
       heartbeat: db.heartbeat(),
       jobs: Object.values(s.jobs || {}).map((j) => ({
@@ -254,6 +267,7 @@ export function showStatus({ projectDir = process.cwd() } = {}) {
         status: j.status,
         attempt: j.attempt,
         issue: j.issue,
+        blocker: j.issue ? classifyBlocker(j, null, s.protectedPaths || []) : null,
         integrated: j.integrated,
         commit: j.report?.commit,
       })),

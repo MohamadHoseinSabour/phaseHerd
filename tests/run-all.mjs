@@ -6,22 +6,29 @@ const testsDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(testsDir, '..');
 
 const suites = [
-  'unit.mjs',
-  'providers.mjs',
-  'improvements.mjs',
-  'doctor.mjs',
-  'dashboard.mjs',
-  'guard.mjs',
-  'engine.mjs',
-  'lifecycle.mjs',
+  { file: 'unit.mjs', args: [], env: {} },
+  { file: 'providers.mjs', args: [], env: {} },
+  { file: 'improvements.mjs', args: [], env: {} },
+  { file: 'recovery.mjs', args: [], env: {} },
+  { file: 'recovery-engine.mjs', args: ['--experimental-test-module-mocks', '--test'], env: { PHASEHERD_TEST_AUTO: '0' } },
+  { file: 'recovery-engine.mjs', args: ['--experimental-test-module-mocks', '--test'], env: { PHASEHERD_TEST_AUTO: '1' } },
+  { file: 'doctor.mjs', args: [], env: {} },
+  { file: 'dashboard.mjs', args: [], env: {} },
+  { file: 'guard.mjs', args: [], env: {} },
+  { file: 'engine.mjs', args: [], env: {} },
+  { file: 'lifecycle.mjs', args: [], env: {} },
 ];
 
 let passed = 0;
-for (const file of suites) {
-  const full = path.join(testsDir, file);
-  const res = spawnSync(process.execPath, [full], { cwd: rootDir, stdio: 'inherit' });
+for (const entry of suites) {
+  const full = path.join(testsDir, entry.file);
+  const res = spawnSync(process.execPath, [...entry.args, full], {
+    cwd: rootDir,
+    stdio: 'inherit',
+    env: { ...process.env, ...entry.env },
+  });
   if (res.status !== 0) {
-    console.error(`\nFAIL: ${file} (exit ${res.status ?? res.signal})`);
+    console.error(`\nFAIL: ${entry.file} (exit ${res.status ?? res.signal})`);
     process.exit(res.status || 1);
   }
   passed++;

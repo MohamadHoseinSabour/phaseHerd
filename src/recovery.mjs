@@ -1,0 +1,392 @@
+import { clean, git, head, must, normalizePathCmp } from './core.mjs';
+import { overlap, phasePlan } from './plan.mjs';
+
+export const recoveryLimit = (cfg) => cfg.maxScopeReplansPerPhase ?? 2;
+const phaseId = (s) => s.roadmap?.[s.phaseIndex]?.id;
+const sameTree = (a, b) => a?.cwd && b?.cwd && normalizePathCmp(a.cwd) === normalizePathCmp(b.cwd);
+export const sameWorktree = sameTree;
+
+const PROTECTED_RE = /protected path|\.phaseherd|herdr-team(-v3)?/i;
+const SCOPE_ISSUE_RE = /beyond (?:the )?(?:declared |allowed )?scope|outside (?:the )?(?:declared |allowed )?scope|requires? (?:changes?|edits?|files?|modifications?) outside|missing (?:from|in) (?:the )?(?:assigned |declared )?scope/i;
+const ENV_RE = /docker|postgres(?:ql)?|database (?:is )?(?:down|unavailable)|econnrefused|license|font file|missing binary|not installed|executable not found/i;
+const QUOTA_RE = /quota|rate limit|429|reserve buffer|insufficient.*remaining|credit/i;
+const PERM_RE = /permission prompt|human approval|manual approval|unauthorized|trust prompt|sign[- ]?in required|authentication required|auth required/i;
+const PROVIDER_RE = /provider.*(?:error|timeout|unavailable|failed)|server error|502|503|504|network error|connection reset|session missing|terminal identity/i;
+
+export function countReplansUsed(s, phase = phaseId(s)) {
+  if (!phase) return 0;
+  return (s.replanHistory || []).filter((x) => x.phase === phase).length;
+}
+
+export function canRequestScopeReplan(s, cfg) {
+  return countReplansUsed(s, phaseId(s)) < recoveryLimit(cfg);
+}
+
+// Classify why a job is blocked so recovery, CLI status, and the dashboard can
+// distinguish actionable scope defects from quota, environment, or approval gates.
+export function classifyBlocker(j, report = null, protectedPaths = []) {
+  if (!j) return { kind: 'unknown', label: 'Unknown', autoRecoverable: false, suggestedAction: null };
+  const issue = String(j.issue || '');
+  const summary = String(report?.summary || '');
+  const text = `${issue}\n${summary}`;
+
+  if (PROTECTED_RE.test(issue) || (Array.isArray(report?.blocker?.requiredPaths) && report.blocker.requiredPaths.some((p) => typeof p === 'string' && overlap([p], protectedPaths)))) {
+    return { kind: 'protected_path', label: 'Protected path violation', autoRecoverable: false, suggestedAction: 'manual' };
+  }
+  if (j.issueKind === 'session' || /session missing|terminal identity/i.test(issue)) {
+    return { kind: 'session', label: 'Agent session missing or changed', autoRecoverable: false, suggestedAction: 'rebind' };
+  }
+  if (j.issueKind === 'uncertain' || /delivery uncertain/i.test(issue)) {
+    return { kind: 'uncertain_side_effect', label: 'Uncertain dispatch delivery', autoRecoverable: false, suggestedAction: 'manual' };
+  }
+  if (j.issueKind === 'timeout' || /exceeded timeout/i.test(issue)) {
+    return { kind: 'timeout', label: 'Job timed out', autoRecoverable: false, suggestedAction: 'retry' };
+  }
+  if (QUOTA_RE.test(text)) {
+    return { kind: 'quota', label: 'Account quota/rate limit', autoRecoverable: false, suggestedAction: 'wait' };
+  }
+  if (PERM_RE.test(text)) {
+    return { kind: 'human_approval', label: 'Human authorization required', autoRecoverable: false, suggestedAction: 'manual' };
+  }
+  if (ENV_RE.test(text)) {
+    return { kind: 'environment', label: 'External environment prerequisite missing', autoRecoverable: false, suggestedAction: 'manual' };
+  }
+  if (report?.status === 'BLOCKED' && report?.blocker?.kind === 'scope') {
+    return { kind: 'scope', label: 'Incomplete task scope', autoRecoverable: true, suggestedAction: 'replan-task' };
+  }
+  if (report?.status === 'BLOCKED' && report?.blocker?.kind === 'dependency') {
+    return { kind: 'dependency', label: 'Missing task dependency', autoRecoverable: true, suggestedAction: 'replan-task' };
+  }
+  if (report?.status === 'BLOCKED' && report?.blocker?.kind === 'environment') {
+    return { kind: 'environment', label: 'External environment prerequisite missing', autoRecoverable: false, suggestedAction: 'manual' };
+  }
+  if (/^Invalid report\/evidence: Worker changed files beyond (?:declared )?scope/i.test(issue) || (j.kind === 'worker' && SCOPE_ISSUE_RE.test(text))) {
+    return { kind: 'scope', label: 'Incomplete task scope', autoRecoverable: true, suggestedAction: 'replan-task' };
+  }
+  if (j.issueKind === 'invalid') {
+    return { kind: 'invalid_evidence', label: 'Invalid report or Git evidence', autoRecoverable: false, suggestedAction: 'retry' };
+  }
+  if (j.issueKind === 'idle') {
+    return { kind: 'idle_no_report', label: 'Agent idle without completion report', autoRecoverable: true, suggestedAction: 'retry' };
+  }
+  if (PROVIDER_RE.test(text)) {
+    return { kind: 'provider_failure', label: 'Provider or network failure', autoRecoverable: false, suggestedAction: 'retry' };
+  }
+  return { kind: 'unknown', label: 'Needs inspection', autoRecoverable: false, suggestedAction: 'manual' };
+}
+
+export function detectScopeConflict(j, report = null, protectedPaths = []) {
+  if (!j || j.kind !== 'worker') return false;
+  const info = classifyBlocker(j, report, protectedPaths);
+  return info.kind === 'scope' || info.kind === 'dependency';
+}
+
+// Produce an accurate high-level status classification that separates the true
+// project state/blocker from transient Lead consultation notices.
+export function summarizeRunStatus(s) {
+  const paused = s.paused || null;
+  const leadAttention = s.leadAttention || null;
+  const jobs = Object.values(s.jobs || {});
+  const activeJobs = jobs.filter((j) => ['intent', 'sent'].includes(j.status));
+  const troubled = activeJobs.filter((j) => j.issue && !['supervise', 'advice'].includes(j.kind));
+  const auxBusy = activeJobs.filter((j) => ['supervise', 'advice'].includes(j.kind));
+  const replansUsed = countReplansUsed(s);
+  const common = {
+    projectBlocker: paused,
+    leadAttention,
+    activeReplan: s.replanRequest || s.replan || null,
+    replansUsed,
+  };
+
+  if (s.stage === 'COMPLETE') {
+    return { code: 'complete', label: 'Completed', reason: s.final?.verdict || 'COMPLETE', ...common };
+  }
+  if (s.manualPause) {
+    return { code: 'waiting_authorization', label: 'Waiting for user authorization', reason: paused || 'Manual pause active', ...common };
+  }
+  if (paused && /quota|reserve buffer/i.test(paused)) {
+    return { code: 'waiting_quota', label: 'Waiting for account quota', reason: paused, ...common };
+  }
+  if (s.stage === 'RECOVERY_PLAN' || s.replanRequest) {
+    return {
+      code: 'replanning_task',
+      label: 'Replanning an invalid task',
+      reason: paused || `Replanning target ${(s.replanRequest || s.replan)?.target || 'task'}`,
+      ...common,
+    };
+  }
+  if (s.stage === 'PHASE_VERIFY' || s.stage === 'FINAL_VERIFY') {
+    if (paused && /empty|configure|missing|docker|postgres|prerequisite/i.test(paused)) {
+      return { code: 'waiting_environment', label: 'Waiting for environment/config prerequisites', reason: paused, ...common };
+    }
+    if (paused && /failed|incomplete|verify-retry/i.test(paused)) {
+      return { code: 'waiting_verification', label: 'Waiting for verification recovery', reason: paused, ...common };
+    }
+    return { code: 'waiting_verification', label: 'Waiting for verification', reason: paused || `Running ${s.stage} checks`, ...common };
+  }
+  if (s.stage === 'REVIEW_PREP' || s.stage === 'REVIEW_SLICES' || s.stage === 'REVIEW') {
+    return { code: 'waiting_review', label: 'Waiting for independent review', reason: paused || `Stage ${s.stage}`, ...common };
+  }
+  if (s.stage === 'INTRO') {
+    return { code: 'waiting_authorization', label: 'Waiting for user request approval', reason: paused || 'Waiting for approved request.json from Tech Lead', ...common };
+  }
+  if (s.stage === 'BLOCKED') {
+    return { code: 'waiting_authorization', label: 'Waiting for user authorization', reason: paused || 'Workflow blocked; manual review required', ...common };
+  }
+  if (paused && ENV_RE.test(paused)) {
+    return { code: 'waiting_environment', label: 'Waiting for external environment prerequisites', reason: paused, ...common };
+  }
+  if (paused && PERM_RE.test(paused)) {
+    return { code: 'waiting_authorization', label: 'Waiting for user authorization', reason: paused, ...common };
+  }
+  if (s.mergeIntent || auxBusy.length > 0) {
+    return { code: 'recovering_task', label: 'Recovering an interrupted or blocked task', reason: paused || (s.mergeIntent ? `Pending merge for ${s.mergeIntent.job}` : `Supervisor/advice active (${auxBusy[0].id})`), ...common };
+  }
+  if (troubled.length > 0) {
+    const first = troubled[0];
+    const kind = classifyBlocker(first, null, s.protectedPaths || []);
+    if (kind.kind === 'environment') {
+      return { code: 'waiting_environment', label: 'Waiting for external environment prerequisites', reason: paused || first.issue, ...common };
+    }
+    if (kind.kind === 'human_approval' || kind.kind === 'protected_path' || kind.kind === 'uncertain_side_effect') {
+      return { code: 'waiting_authorization', label: 'Waiting for user authorization', reason: paused || first.issue, ...common };
+    }
+    if (kind.kind === 'quota') {
+      return { code: 'waiting_quota', label: 'Waiting for account quota', reason: paused || first.issue, ...common };
+    }
+    return { code: 'recovering_task', label: 'Recovering an interrupted or blocked task', reason: paused || `${first.id}: ${first.issue}`, ...common };
+  }
+  if (s.stage === 'WORK' && s.batch?.tasks) {
+    const pendingTasks = s.batch.tasks.filter((t) => !t.integrated && !s.jobs[t.jobId]);
+    const runningTasks = s.batch.tasks.filter((t) => !t.integrated && s.jobs[t.jobId] && ['pending', 'intent', 'sent'].includes(s.jobs[t.jobId].status));
+    if (runningTasks.length === 0 && pendingTasks.length > 0) {
+      const blockedByDep = pendingTasks.every((t) => !t.dependsOn.every((d) => s.batch.tasks.find((x) => x.id === d)?.integrated));
+      if (blockedByDep) {
+        return { code: 'waiting_dependencies', label: 'Waiting for dependencies', reason: paused || 'Pending tasks wait on upstream dependencies', ...common };
+      }
+    }
+  }
+  return { code: 'working', label: 'Actively working', reason: paused || `Stage ${s.stage}`, ...common };
+}
+
+// Scope is never widened on an existing job. Replan only the unfinished batch.
+export function requestScopeReplan(s, cfg, target, source = 'operator') {
+  must(s.stage === 'WORK' && s.batch && !s.mergeIntent, 'Scope replan requires WORK with no pending merge');
+  const j = s.jobs[target];
+  must(
+    j?.kind === 'worker' &&
+      ['sent', 'intent'].includes(j.status) &&
+      j.issue &&
+      s.batch.tasks.some((t) => t.jobId === target && !t.integrated),
+    'Target must be an unfinished blocked worker in the current batch'
+  );
+  if (s.replanRequest) {
+    must(s.replanRequest.target === target, 'Another scope replan is already requested');
+    return false;
+  }
+  const used = countReplansUsed(s);
+  must(used < recoveryLimit(cfg), 'Scope replan limit reached; manual inspection required');
+  s.replanRequest = { target, source, at: Date.now(), phase: phaseId(s), number: used + 1 };
+  return true;
+}
+
+export function snapshotUnfinished(s, { lookup, isReady, readReport, reportFile }) {
+  const remaining = [];
+  for (const t of s.batch.tasks.filter((t) => !t.integrated)) {
+    const j = s.jobs[t.jobId];
+    if (j?.integrated) continue;
+    if (j?.status === 'accepted') return null; // integrate accepted evidence first
+    const a = j && s.agents.find((a) => a.name === j.agent);
+    if (j && ['intent', 'sent', 'pending'].includes(j.status)) {
+      if (!a || !isReady(lookup(a))) return null;
+      if (s.agents.some((other) => other.name !== a.name && sameTree(a, other) && !isReady(lookup(other)))) return null;
+    }
+    if (j && a && j.attempt && j.inputSha) {
+      must(git(a.cwd, 'branch', '--show-current') === a.branch, 'Old worker branch differs from controller state; inspect before replan');
+      git(a.cwd, 'merge-base', '--is-ancestor', j.inputSha, head(a.cwd));
+    }
+    const evidence = j && a && j.attempt ? {
+      jobId: j.id,
+      attempt: j.attempt,
+      scope: j.scope,
+      issue: j.issue || null,
+      reportFile: reportFile(j),
+      report: readReport(j) || null,
+      branch: a.branch,
+      worktree: a.cwd,
+      head: head(a.cwd),
+      clean: clean(a.cwd),
+    } : null;
+    remaining.push({
+      id: t.id,
+      objective: t.objective,
+      scope: t.scope,
+      dependsOn: t.dependsOn,
+      profile: t.profile,
+      jobId: t.jobId,
+      evidence,
+    });
+  }
+  return remaining.length ? remaining : null;
+}
+
+export function validateRecoveryPlan(s, cfg, report) {
+  must(s.replan && s.stage === 'RECOVERY_PLAN' && report.status === 'DONE', 'No active recovery plan');
+  must(report.inputSha === s.replan.candidate && s.candidate === s.replan.candidate, 'Recovery candidate changed');
+  const plan = phasePlan(report, cfg);
+  const remainingIds = new Set(s.replan.remaining.map((t) => t.id));
+  const seenOld = new Set();
+  must(Array.isArray(report.coverage), 'Recovery plan must include a coverage array');
+  for (const c of report.coverage) {
+    must(c && typeof c.oldTask === 'string' && remainingIds.has(c.oldTask), `Recovery coverage references unknown task: ${c?.oldTask}`);
+    must(!seenOld.has(c.oldTask), `Duplicate recovery coverage entry for: ${c.oldTask}`);
+    seenOld.add(c.oldTask);
+    must(
+      Array.isArray(c.newTasks) &&
+        c.newTasks.length > 0 &&
+        c.newTasks.every((id) => plan.tasks.some((n) => n.id === id)),
+      `Recovery coverage for '${c.oldTask}' must map to valid new task IDs`
+    );
+  }
+  // Require explicit traceability to every unfinished task; no silently dropped objectives.
+  must(
+    s.replan.remaining.every((t) => seenOld.has(t.id)),
+    'Recovery plan must map every unfinished task to new task IDs'
+  );
+  return plan;
+}
+
+export function installRecoveryPlan(s, cfg, report) {
+  const plan = validateRecoveryPlan(s, cfg, report);
+  const recovery = s.replan;
+  const prefix = `p-${recovery.phase}-r${recovery.revision}-replan${recovery.number}`;
+  const oldIds = new Set(recovery.remaining.map((t) => t.jobId));
+  const preservedIntegrated = (s.batch?.tasks || [])
+    .filter((t) => t.integrated)
+    .map((t) => ({ id: t.id, jobId: t.jobId, integrationSha: s.jobs[t.jobId]?.integrationSha || null }));
+
+  for (const aux of Object.values(s.jobs)) {
+    if (oldIds.has(aux.target) && ['supervise', 'advice'].includes(aux.kind) && aux.status !== 'accepted') {
+      aux.status = 'superseded';
+      aux.supersededBy = prefix;
+    }
+  }
+  for (const t of recovery.remaining) {
+    const j = s.jobs[t.jobId];
+    if (j) {
+      must(!j.integrated && j.status !== 'accepted', 'Cannot supersede accepted work');
+      j.status = 'superseded';
+      j.supersededBy = prefix;
+      j.supersededAt = Date.now();
+    }
+  }
+  s.replanHistory ??= [];
+  s.replanHistory.push({
+    ...recovery,
+    planJob: report.jobId,
+    coverage: report.coverage,
+    preservedIntegrated,
+    newTasks: plan.tasks.map((t) => ({ id: t.id, scope: t.scope, dependsOn: t.dependsOn })),
+  });
+  s.batch = {
+    workerCount: plan.workerCount,
+    tasks: plan.tasks.map((t) => ({
+      ...t,
+      jobId: `${prefix}-task-${t.id}`,
+      integrated: false,
+      recoveryNumber: recovery.number,
+    })),
+  };
+  delete s.replan;
+  delete s.replanRequest;
+  s.stage = 'WORK';
+  s.paused = null;
+}
+
+export function buildRecoveryEvidence(s, task) {
+  if (!task?.recoveryNumber) return [];
+  const hist = (s.replanHistory || []).find((h) => h.phase === phaseId(s) && h.number === task.recoveryNumber);
+  if (!hist) return [];
+  const mappedOld = new Set(
+    (hist.coverage || [])
+      .filter((c) => Array.isArray(c.newTasks) && c.newTasks.includes(task.id))
+      .map((c) => c.oldTask)
+  );
+  return (hist.remaining || [])
+    .filter((x) => x.evidence)
+    .map((x) => ({
+      id: x.id,
+      matchedOldTask: mappedOld.has(x.id),
+      evidence: {
+        branch: x.evidence.branch,
+        head: x.evidence.head,
+        clean: x.evidence.clean,
+        reportFile: x.evidence.reportFile,
+        scope: x.evidence.scope,
+        issue: x.evidence.issue,
+        blocker: x.evidence.report?.blocker || null,
+      },
+    }));
+}
+
+const knownPreservedHead = (s, a, sha) => (s.replanHistory || []).some((h) =>
+  (h.remaining || []).some((t) => t.evidence?.branch === a.branch && t.evidence?.head === sha));
+
+export function canUseWorkerBase(s, a) {
+  try {
+    if (!clean(a.cwd)) return false;
+    const current = git(a.cwd, 'branch', '--show-current');
+    if (a.baseSwitch) {
+      return [a.baseSwitch.fromBranch, a.baseSwitch.toBranch].includes(current);
+    }
+    if (current !== a.branch) return false;
+    const sha = head(a.cwd);
+    try { git(a.cwd, 'merge-base', '--is-ancestor', sha, s.candidate); return true; } catch {}
+    return knownPreservedHead(s, a, sha);
+  } catch { return false; }
+}
+
+// Preserve a clean divergent worker's original branch. Intent is saved before
+// switching; recovery is idempotent after a controller crash. Never reset or clean.
+export function prepareWorkerBase(s, a, save, projectProjection = () => {}) {
+  must(clean(a.cwd), 'Worker worktree is dirty; preserved for inspection');
+  const branch = () => git(a.cwd, 'branch', '--show-current');
+  const candidate = s.candidate;
+  if (a.baseSwitch) {
+    const x = a.baseSwitch;
+    must(branch() === x.fromBranch || branch() === x.toBranch, 'Unexpected worker branch during preserved branch switch');
+    if (branch() === x.fromBranch) {
+      must(head(a.cwd) === x.fromSha, 'Preserved worker HEAD changed');
+      let exists = false;
+      try {
+        // If the process stopped after branch creation, only use the exact intended ref.
+        const sha = git(a.cwd, 'rev-parse', '--verify', `refs/heads/${x.toBranch}`);
+        must(sha === x.toSha, 'Recovery branch already exists at different SHA');
+        exists = true;
+      } catch (e) { if (e.message.includes('different SHA')) throw e; }
+      git(a.cwd, 'switch', ...(exists ? [x.toBranch] : ['-c', x.toBranch, x.toSha]));
+    }
+    must(branch() === x.toBranch && head(a.cwd) === x.toSha, 'Recovery branch switch not verified');
+    a.preservedBranches ??= [];
+    a.preservedBranches.push({ branch: x.fromBranch, sha: x.fromSha });
+    a.branch = x.toBranch;
+    delete a.baseSwitch;
+    save('worker-branch-preserved', { agent: a.name, ...x });
+    projectProjection();
+  }
+  must(branch() === a.branch, 'Worker on unexpected branch');
+  if (head(a.cwd) === candidate) return;
+  let ancestor = false;
+  try { git(a.cwd, 'merge-base', '--is-ancestor', head(a.cwd), candidate); ancestor = true; } catch {}
+  if (ancestor) {
+    git(a.cwd, 'merge', '--ff-only', candidate);
+    must(head(a.cwd) === candidate, 'Worker fast-forward not verified');
+    return;
+  }
+  must(knownPreservedHead(s, a, head(a.cwd)), 'Unexpected divergent worker history; refusing to change branch');
+  const slug = a.name.startsWith(`${s.runId}-`) ? a.name.slice(s.runId.length + 1) : a.name;
+  const x = { fromBranch: a.branch, fromSha: head(a.cwd), toBranch: `phaseherd/${s.runId}/${slug}-base-${s.seq + 1}`, toSha: candidate };
+  a.baseSwitch = x;
+  save('worker-branch-switch-intent', { agent: a.name, ...x });
+  prepareWorkerBase(s, a, save, projectProjection);
+}

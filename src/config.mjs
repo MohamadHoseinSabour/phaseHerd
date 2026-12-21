@@ -71,6 +71,10 @@ export function createDefaultConfig({
     jobTimeoutMinutes: 45,
     leadIdleGraceSeconds: 30,
     leadConsultMinutes: 5,
+    leadDirectConsult: true,
+    leadDirectConsultMinutes: 20,
+    autoScopeReplan: true,
+    maxScopeReplansPerPhase: 2,
     contextCheckSeconds: 60,
     contextRotatePercent: 85,
     maxFilesPerReviewSlice: 20,
@@ -204,6 +208,10 @@ export function validateConfig(cfg, { profiles = null, requireAgyConfirm = false
   must(Number.isInteger(cfg.quota.pollSeconds) && cfg.quota.pollSeconds >= 15 && cfg.quota.pollSeconds <= 120, 'quota.pollSeconds must be 15..120');
 
   must(Number.isInteger(cfg.maxReviewRounds) && cfg.maxReviewRounds >= 1 && cfg.maxReviewRounds <= 6, 'maxReviewRounds must be 1..6');
+  must(cfg.leadDirectConsult == null || typeof cfg.leadDirectConsult === 'boolean', 'leadDirectConsult must be boolean');
+  must(cfg.leadDirectConsultMinutes == null || (Number.isInteger(cfg.leadDirectConsultMinutes) && cfg.leadDirectConsultMinutes >= 1 && cfg.leadDirectConsultMinutes <= 60), 'leadDirectConsultMinutes must be 1..60');
+  must(cfg.autoScopeReplan == null || typeof cfg.autoScopeReplan === 'boolean', 'autoScopeReplan must be boolean');
+  must(cfg.maxScopeReplansPerPhase == null || (Number.isInteger(cfg.maxScopeReplansPerPhase) && cfg.maxScopeReplansPerPhase >= 1 && cfg.maxScopeReplansPerPhase <= 5), 'maxScopeReplansPerPhase must be 1..5');
   must(Number.isInteger(cfg.maxRetries) && cfg.maxRetries >= 0 && cfg.maxRetries <= 3, 'maxRetries must be 0..3');
   must(Number.isInteger(cfg.maxPhases) && cfg.maxPhases >= 1 && cfg.maxPhases <= 100, 'maxPhases must be 1..100');
   must(Number.isInteger(cfg.maxTasksPerPhase) && cfg.maxTasksPerPhase >= 1 && cfg.maxTasksPerPhase <= 30, 'maxTasksPerPhase must be 1..30');

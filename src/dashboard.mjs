@@ -1,16 +1,21 @@
 import http from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { classifyBlocker, summarizeRunStatus } from './recovery.mjs';
 
 // Expose only sanitized operational state: never raw prompts, credentials, or terminal logs.
 export function sanitizeDashboardState(s, db) {
   return {
     runId: s.runId,
     stage: s.stage,
+    statusSummary: summarizeRunStatus(s),
     phase: s.roadmap?.[s.phaseIndex]?.title || null,
     phaseIndex: s.phaseIndex == null ? null : s.phaseIndex + 1,
     total: s.roadmap?.length || 0,
     approved: (s.phases || []).map((p) => ({ id: p.id, title: p.title, sha: p.sha, tag: p.tag })),
     paused: s.paused || null,
+    leadAttention: s.leadAttention || null,
+    replan: s.replanRequest || s.replan || null,
+    scopeReplans: (s.replanHistory || []).map((h) => ({ phase: h.phase, number: h.number, target: h.target, source: h.source, planJob: h.planJob })),
     manualPause: Boolean(s.manualPause),
     candidate: s.candidate || null,
     quota: s.quota
@@ -51,6 +56,7 @@ export function sanitizeDashboardState(s, db) {
       status: j.status,
       attempt: j.attempt,
       issue: j.issue || null,
+      blocker: j.issue ? classifyBlocker(j, null, s.protectedPaths || []) : null,
       integrated: Boolean(j.integrated),
       commit: j.report?.commit || null,
     })),
@@ -80,6 +86,8 @@ function renderHtml(token, nonce, lang = 'en') {
         eventsSection: 'رخدادها',
         commandsSection: 'دستورهای کنترلی',
         retry: 'تلاش مجدد',
+        replan: 'بازبرنامه‌ریزی',
+        leadNotice: 'اعلان لیدر',
         noAlert: 'بدون هشدار ثبت‌شده',
       }
     : {
@@ -95,6 +103,8 @@ function renderHtml(token, nonce, lang = 'en') {
         eventsSection: 'Events',
         commandsSection: 'Control Commands',
         retry: 'Retry',
+        replan: 'Replan',
+        leadNotice: 'Lead Notice',
         noAlert: 'No active warnings',
       };
 
@@ -140,7 +150,7 @@ small{color:#96a6bc}#attention{color:#ffc186;white-space:pre-wrap;margin-bottom:
   </div>
 </header>
 <section class="grid" id="metrics"></section>
-<section><h2>${t.quotaSection}</h2><div id="attention"></div><div class="grid" id="quota"></div></section>
+<section><h2>${t.quotaSection}</h2><div id="attention"></div><div id="lead-attention"></div><div class="grid" id="quota"></div></section>
 <section><h2>${t.agentsSection}</h2><table><thead><tr><th>Agent</th><th>Provider / Model / Effort</th><th>Session</th><th>Active Job</th></tr></thead><tbody id="agents"></tbody></table></section>
 <section><h2>${t.jobsSection}</h2><table><thead><tr><th>Job ID</th><th>Status</th><th>Attempt</th><th>Issue / Commit</th><th>Action</th></tr></thead><tbody id="jobs"></tbody></table></section>
 <section><h2>${t.phasesSection}</h2><div id="phases"></div></section>
@@ -175,6 +185,7 @@ async function refresh(){
     const age=s.heartbeat?Math.round((Date.now()-s.heartbeat)/1000):null;
     tx(el('connection'),s.runId+' | '+(age===null?'No controller':age<20?'Controller active':'Stale heartbeat')+' | '+(age??'—')+'s');
     const metrics=[
+      ['Status',s.statusSummary?.label||s.stage],
       ['Stage',s.stage],
       ['Phase',s.phaseIndex!=null?s.phaseIndex+' / '+s.total:'—'],
       ['Approved Phases',s.approved.length],
@@ -182,7 +193,8 @@ async function refresh(){
       ['Code Memory',s.memory?s.memory.symbols+' symbols ('+s.memory.mode+')':'—']
     ];
     el('metrics').replaceChildren(...metrics.map(([k,v])=>{const x=node('div',null,'metric');x.append(node('small',k),node('b',v));return x;}));
-    tx(el('attention'),s.paused||${JSON.stringify(t.noAlert)});
+    tx(el('attention'),s.paused||s.statusSummary?.reason||${JSON.stringify(t.noAlert)});
+    tx(el('lead-attention'),s.leadAttention?${JSON.stringify(t.leadNotice)}+': '+s.leadAttention:'');
     el('quota').replaceChildren(...(s.quota?.accounts||[]).map(a=>{
       const x=node('div',null,'metric'),b=node('div',null,'bar'),i=node('i');
       const pct=a.remaining;
@@ -204,7 +216,16 @@ async function refresh(){
       const btn=node('button',${JSON.stringify(t.retry)});
       btn.disabled=!j.issue||!['intent','sent'].includes(j.status)||['intro','final','supervise','advice'].includes(j.kind);
       btn.onclick=()=>command('retry',j.id);
-      return row([node('span',j.id,'ltr'),st,j.attempt,node('div',j.issue||j.commit||'—','ltr'),btn]);
+      const actions=node('div',null,'actions');
+      actions.append(btn);
+      if(j.kind==='worker'&&j.issue&&['intent','sent'].includes(j.status)&&s.stage==='WORK'){
+        const rp=node('button',${JSON.stringify(t.replan)});
+        rp.disabled=Boolean(s.replan);
+        rp.onclick=()=>command('replan-task',j.id);
+        actions.append(rp);
+      }
+      const detail=j.issue?(j.blocker?.label?'['+j.blocker.label+'] ':'')+j.issue:(j.commit||'—');
+      return row([node('span',j.id,'ltr'),st,j.attempt,node('div',detail,'ltr'),actions]);
     }));
     el('phases').replaceChildren(...s.approved.map(p=>node('p',p.title+' • '+p.sha.slice(0,12)+' • '+p.tag,'ltr')));
     table('events',s.events.slice().reverse().map(e=>row([e.at,e.event,e.detail])));
@@ -276,7 +297,7 @@ export async function dashboard(db, cfg, project) {
       req.on('end', () => {
         try {
           const body = JSON.parse(raw);
-          if (!['pause', 'resume', 'retry', 'lead-consult'].includes(body.action)) {
+          if (!['pause', 'resume', 'retry', 'lead-consult', 'replan-task'].includes(body.action)) {
             throw Error('Invalid control action');
           }
           json(200, { id: db.enqueue(body.action, body.target || null) });

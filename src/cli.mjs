@@ -13,6 +13,10 @@ import {
 } from './lifecycle.mjs';
 import { providerCapabilitiesSummary } from './providers/index.mjs';
 
+const VALUE_FLAGS = ['preset', 'config', 'export', 'import', 'import-v3', 'project', 'target'];
+const RECOVER_ACTIONS = ['retry', 'rebind', 'verify-retry', 'lead-consult', 'escalate-task', 'replan-task'];
+const TARGET_REQUIRED_ACTIONS = ['retry', 'rebind', 'verify-retry', 'escalate-task', 'replan-task'];
+
 function parseFlags(args) {
   const flags = {};
   const positionals = [];
@@ -21,11 +25,19 @@ function parseFlags(args) {
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       if (eq >= 0) {
-        flags[a.slice(2, eq)] = a.slice(eq + 1);
+        const key = a.slice(2, eq);
+        const val = a.slice(eq + 1);
+        if (VALUE_FLAGS.includes(key) && !val.trim()) {
+          throw Error(`Option --${key} requires a non-empty value.`);
+        }
+        flags[key] = val;
       } else {
         const key = a.slice(2);
         const next = args[i + 1];
-        if (next && !next.startsWith('--') && ['preset', 'config', 'export', 'import', 'import-v3', 'project', 'target'].includes(key)) {
+        if (VALUE_FLAGS.includes(key)) {
+          if (!next || next.startsWith('--')) {
+            throw Error(`Option --${key} requires a value.${key === 'project' ? ' Pass a repository path or run PhaseHerd from the repository root.' : ''}`);
+          }
           flags[key] = next;
           i++;
         } else {
@@ -54,7 +66,7 @@ Commands:
   pause                     Queue a soft pause request for the active controller
   resume                    Clear pause flag and resume the controller
   retry <job-id>            Queue targeted retry for an idle, unaccepted job
-  recover <action> <target> Queue recovery: retry | rebind | verify-retry | lead-consult | escalate-task
+  recover <action> <target> Queue recovery: retry | rebind | verify-retry | lead-consult | escalate-task | replan-task
   dashboard                 Launch the localhost-only management dashboard
   update                    Show safe upgrade plan preserving config, DB, worktrees, checkpoints
   uninstall                 Safely remove PhaseHerd metadata (never touches source code)
@@ -88,6 +100,9 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   const { flags, positionals } = parseFlags(argv.slice(1));
+  if (flags.project !== undefined && (typeof flags.project !== 'string' || !flags.project.trim())) {
+    throw Error('--project requires a repository path. Or run PhaseHerd from the repository root.');
+  }
   const projectDir = path.resolve(flags.project || process.cwd());
 
   switch (first) {
@@ -162,17 +177,22 @@ export async function main(argv = process.argv.slice(2)) {
       return;
 
     case 'retry': {
-      const jobId = positionals[0] || flags.target;
-      if (!jobId) throw Error('Usage: phaseherd retry <job-id>');
-      enqueueControl({ projectDir, action: 'retry', target: jobId });
+      const jobId = positionals[0] || (typeof flags.target === 'string' ? flags.target : null);
+      if (!jobId || !jobId.trim()) throw Error('Usage: phaseherd retry <job-id>');
+      enqueueControl({ projectDir, action: 'retry', target: jobId.trim() });
       return;
     }
 
     case 'recover': {
       const action = positionals[0];
-      const target = positionals[1] || null;
-      if (!action) throw Error('Usage: phaseherd recover <retry|rebind|verify-retry|lead-consult|escalate-task> [target]');
-      enqueueControl({ projectDir, action, target });
+      const target = positionals[1] || (typeof flags.target === 'string' ? flags.target : null);
+      if (!action || !RECOVER_ACTIONS.includes(action)) {
+        throw Error(`Usage: phaseherd recover <${RECOVER_ACTIONS.join('|')}> [target]`);
+      }
+      if (TARGET_REQUIRED_ACTIONS.includes(action) && (!target || !target.trim())) {
+        throw Error(`Recovery action '${action}' requires a target ID. Usage: phaseherd recover ${action} <target>`);
+      }
+      enqueueControl({ projectDir, action, target: target ? target.trim() : null });
       return;
     }
 

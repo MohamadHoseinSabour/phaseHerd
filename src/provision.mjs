@@ -224,7 +224,7 @@ export async function createWorker(s, cfg, profileId, save) {
   if (!wp) throw Error(`Unknown worker profile: ${profileId}`);
   const adapter = getProvider(wp.provider || 'opencode');
   if (!adapter) throw Error(`Unknown worker provider: ${wp.provider}`);
-  const count = s.agents.filter((a) => a.role === 'worker').length;
+  const count = s.agents.filter((a) => a.role === 'worker' && !a.escalatedFrom).length;
   if (count >= cfg.maxWorkers) throw Error('Worker slot cap reached.');
   const n = count + 1;
   const suffix = `w${String(n).padStart(2, '0')}`;

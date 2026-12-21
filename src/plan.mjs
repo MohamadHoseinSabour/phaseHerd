@@ -55,7 +55,7 @@ export function phasePlan(r, cfg) {
   );
   check(unique(r.tasks.map((t) => t.id)), 'Duplicate task IDs');
   for (const t of r.tasks) {
-    check(!t.scope.some((p) => scoped(p, cfg.protectedPaths || [])), `Task touches a protected path: ${t.id}`);
+    check(!overlap(t.scope, cfg.protectedPaths || []), `Task touches a protected path: ${t.id}`);
   }
   const map = new Map(r.tasks.map((t) => [t.id, t]));
   const closure = (id, stack = []) => {
@@ -108,11 +108,11 @@ export function buildFastFixPlan(findings, cfg, revision) {
   const scopes = [];
   const notes = [];
   for (const f of findings) {
-    if (!f || typeof f !== 'object' || !str(f.message) || !Array.isArray(f.scope) || !f.scope.length) {
+    if (!f || typeof f !== 'object' || f.scopeComplete !== true || !str(f.message) || !Array.isArray(f.scope) || !f.scope.length) {
       return null;
     }
     for (const s of f.scope) {
-      if (!isSafeScopePath(s) || scoped(s, protectedPaths)) return null;
+      if (!isSafeScopePath(s) || overlap([s], protectedPaths)) return null;
       if (!scopes.includes(s)) scopes.push(s);
     }
     notes.push(f.message.trim());

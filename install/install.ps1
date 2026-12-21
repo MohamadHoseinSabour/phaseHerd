@@ -34,7 +34,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.0.1",
     [string]$Repo = "MohamadHoseinSabour/phaseHerd",
     [string]$ArchivePath = "",
     [string]$ChecksumsPath = "",
@@ -200,11 +200,23 @@ try {
     New-Item -ItemType Directory -Path $versionsDir -Force | Out-Null
     New-Item -ItemType Directory -Path $binDir -Force | Out-Null
 
+    $backupDir = ""
     if (Test-Path $targetDir) {
-        Write-Step "Version $cleanVersion already exists at $targetDir; refreshing installation files in place (user data untouched)."
-        Remove-Item -Path $targetDir -Recurse -Force
+        Write-Step "Version $cleanVersion already exists at $targetDir; staging backup before refreshing files (user data untouched)."
+        $backupDir = "$targetDir.bak-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+        Move-Item -Path $targetDir -Destination $backupDir
     }
-    Move-Item -Path $payloadDir -Destination $targetDir
+    try {
+        Move-Item -Path $payloadDir -Destination $targetDir
+        if ($backupDir -and (Test-Path $backupDir)) {
+            Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+        if ($backupDir -and (Test-Path $backupDir) -and -not (Test-Path $targetDir)) {
+            Move-Item -Path $backupDir -Destination $targetDir
+        }
+        throw
+    }
 
     # Create user-level CLI shims pointing to the installed version
     $entryScript = Join-Path $targetDir "bin\phaseherd.mjs"

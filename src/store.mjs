@@ -162,10 +162,10 @@ export class Store {
   }
 
   enqueue(action, target = null) {
-    if (!['pause', 'resume', 'retry', 'rebind', 'verify-retry', 'lead-consult', 'escalate-task'].includes(action)) {
+    if (!['pause', 'resume', 'retry', 'rebind', 'verify-retry', 'lead-consult', 'escalate-task', 'replan-task'].includes(action)) {
       throw Error(`Invalid control action: ${action}`);
     }
-    if (['retry', 'rebind', 'verify-retry', 'escalate-task'].includes(action) && (!target || typeof target !== 'string' || target.length > 150)) {
+    if (['retry', 'rebind', 'verify-retry', 'escalate-task', 'replan-task'].includes(action) && (!target || typeof target !== 'string' || target.length > 150)) {
       throw Error(`A valid target is required for '${action}'`);
     }
     const id = randomBytes(12).toString('hex');

@@ -5,7 +5,7 @@ set -euo pipefail
 # NOTE: Windows PowerShell (install.ps1) is the primary supported installer platform.
 # This script verifies SHA-256 checksums and never requires root or gh CLI.
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 REPO="MohamadHoseinSabour/phaseHerd"
 INSTALL_ROOT="${PHASEHERD_INSTALL_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/phaseherd-cli}"
 BIN_DIR="${HOME}/.local/bin"
@@ -87,8 +87,17 @@ if [[ ! -f "${PAYLOAD}/bin/phaseherd.mjs" ]]; then
   PAYLOAD="${SUB}"
 fi
 
-rm -rf "${TARGET_DIR}"
-mv "${PAYLOAD}" "${TARGET_DIR}"
+BACKUP_DIR=""
+if [[ -e "${TARGET_DIR}" ]]; then
+  BACKUP_DIR="${TARGET_DIR}.bak-$$"
+  mv "${TARGET_DIR}" "${BACKUP_DIR}"
+fi
+if mv "${PAYLOAD}" "${TARGET_DIR}"; then
+  [[ -n "${BACKUP_DIR}" && -e "${BACKUP_DIR}" ]] && rm -rf "${BACKUP_DIR}" || true
+else
+  [[ -n "${BACKUP_DIR}" && -e "${BACKUP_DIR}" && ! -e "${TARGET_DIR}" ]] && mv "${BACKUP_DIR}" "${TARGET_DIR}" || true
+  exit 1
+fi
 cat > "${BIN_DIR}/phaseherd" <<EOF
 #!/usr/bin/env sh
 exec node "${TARGET_DIR}/bin/phaseherd.mjs" "\$@"

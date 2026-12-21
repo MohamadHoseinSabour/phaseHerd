@@ -9,6 +9,18 @@ import { createEscalationAgent, createWorker, ensureTree, projection, provision,
 import { newDuplicates, refreshMemoryIncremental } from './memory.mjs';
 import { getProvider } from './providers/index.mjs';
 import { parseContext } from './context.mjs';
+import {
+  buildRecoveryEvidence,
+  canRequestScopeReplan,
+  canUseWorkerBase,
+  detectScopeConflict,
+  installRecoveryPlan,
+  prepareWorkerBase,
+  requestScopeReplan,
+  sameWorktree,
+  snapshotUnfinished,
+  validateRecoveryPlan,
+} from './recovery.mjs';
 
 const ancestry = (cwd, a, b) => {
   try {
@@ -52,15 +64,12 @@ export function verifyWorker(s, j, a, r) {
   );
   const files = changed(a.cwd, j.inputSha, r.commit);
   must(files.length > 0, 'No source change; task must be revised, not falsely completed');
-  must(
-    files.every(
-      (f) =>
-        scoped(f, j.scope) &&
-        !/^(\.phaseherd|herdr-team(-v3)?)\//i.test(f) &&
-        !scoped(f, s.protectedPaths || [])
-    ),
-    'Worker changed files beyond scope or protected paths'
+  const protectedFiles = files.filter(
+    (f) => /^(\.phaseherd|herdr-team(-v3)?)\//i.test(f) || scoped(f, s.protectedPaths || [])
   );
+  must(protectedFiles.length === 0, `Worker changed protected paths: ${protectedFiles.join(', ')}`);
+  const outOfScope = files.filter((f) => !scoped(f, j.scope));
+  must(outOfScope.length === 0, `Worker changed files beyond declared scope: ${outOfScope.join(', ')}`);
   const commits = git(a.cwd, 'rev-list', `${j.inputSha}..${r.commit}`).split('\n').filter(Boolean);
   must(commits.length > 0, 'No worker commit found');
   for (const c of commits) {
@@ -307,23 +316,37 @@ export async function engine(store, s, cfg, opts = {}) {
       return { ...common, phases: [{ id: 'p01', title: '...', objective: '...', acceptance: ['...'] }] };
     }
     if (j.kind === 'plan') {
-      return { ...common, workerCount: 1, tasks: [{ id: 'task01', objective: '...', scope: ['src/module'], dependsOn: [], profile: cfg.workerProfiles[0].id }] };
+      return {
+        ...common,
+        workerCount: 1,
+        tasks: [{ id: 'task01', objective: '...', scope: ['src/module'], dependsOn: [], profile: cfg.workerProfiles[0].id }],
+        ...(j.recoveryPlan ? { coverage: [{ oldTask: 'unfinished-task-id', newTasks: ['task01'] }] } : {}),
+      };
     }
     if (j.kind === 'worker' || j.kind === 'merge-repair') {
-      return { ...common, commit: 'full SHA', tests: [{ command: '...', exitCode: 0 }], unrunChecks: [] };
+      return {
+        ...common,
+        status: j.kind === 'worker' ? 'DONE or BLOCKED' : 'DONE',
+        commit: 'full SHA',
+        tests: [{ command: '...', exitCode: 0 }],
+        unrunChecks: [],
+        ...(j.kind === 'worker'
+          ? { blocker: { kind: 'scope | dependency | environment (only if BLOCKED)', requiredPaths: ['exact/repo-relative/path'] } }
+          : {}),
+      };
     }
     if (j.kind === 'review' || j.kind === 'review-slice') {
       return {
         ...common,
         status: 'APPROVED or CHANGES_REQUIRED',
-        findings: [],
+        findings: [{ message: 'blocking issue (empty array for APPROVED)', scope: ['path/to/affected/file'], scopeComplete: false }],
         tests: [{ command: '...', exitCode: 0 }],
         duplicateDispositions: [{ key: 'exact duplicate key', reason: 'evidence for intentional reuse or exception' }],
         unrunChecks: [],
       };
     }
     if (j.kind === 'supervise' || j.kind === 'advice') {
-      return { ...common, decision: 'RETRY or WAIT or ESCALATE or MANUAL', reason: '...', advice: '...' };
+      return { ...common, decision: j.kind === 'advice' ? 'RETRY or WAIT or ESCALATE or MANUAL or REPLAN' : 'RETRY or WAIT or ESCALATE or MANUAL', reason: '...', advice: '...' };
     }
     return common;
   }
@@ -494,6 +517,9 @@ export async function engine(store, s, cfg, opts = {}) {
     must(ready(lookup(a, ls)), 'Target must be verified idle/done; do not interrupt or duplicate an active job');
     const r = readReport(j);
     must(!r || r.status === 'BLOCKED' || j.issueKind === 'invalid', 'A valid completion report is present; controller must validate it instead of retrying');
+    if (j.kind === 'worker' && detectScopeConflict(j, r, s.protectedPaths || [])) {
+      throw Error('Task has a scope/dependency conflict; retrying the unchanged scope cannot resolve it. Use recover replan-task instead');
+    }
     must(j.attempt < 1 + cfg.maxRetries, 'Retry limit reached; manual inspection required');
     if (j.kind === 'worker') {
       must(git(a.cwd, 'branch', '--show-current') === a.branch && ancestry(a.cwd, j.inputSha, head(a.cwd)), 'Worker branch changed unexpectedly');
@@ -513,10 +539,22 @@ export async function engine(store, s, cfg, opts = {}) {
 
   async function supervise(ls) {
     const troubled = Object.values(s.jobs).filter(
-      (j) => !auxiliary(j) && j.issue && ['sent', 'intent'].includes(j.status) && !['intro', 'final', 'session'].includes(j.kind) && j.issueKind !== 'session'
+      (j) =>
+        !auxiliary(j) &&
+        j.issue &&
+        ['sent', 'intent'].includes(j.status) &&
+        !['intro', 'final', 'session'].includes(j.kind) &&
+        j.issueKind !== 'session' &&
+        (!s.replanRequest || (s.stage === 'RECOVERY_PLAN' && j.recoveryPlan === true))
     );
     for (const j of troubled) {
-      if (j.attempt >= 1 + cfg.maxRetries) {
+      const scopeReplanEligible =
+        s.stage === 'WORK' &&
+        j.kind === 'worker' &&
+        cfg.autoScopeReplan !== false &&
+        canRequestScopeReplan(s, cfg) &&
+        detectScopeConflict(j, readReport(j), s.protectedPaths || []);
+      if (j.attempt >= 1 + cfg.maxRetries && !scopeReplanEligible) {
         note(`Retry limit reached for ${j.id}`);
         continue;
       }
@@ -573,13 +611,13 @@ export async function engine(store, s, cfg, opts = {}) {
           'advice',
           mgr,
           j.inputSha,
-          `Read supervisor report and blocker for ${j.id}. Diagnose a safe solution without changing scope, source, or permissions. Give actionable guidance; MANUAL if unsafe. No direct dispatch.`,
+          `Read supervisor report and blocker for ${j.id}. Diagnose a safe solution without changing source, scope or permissions yourself. If a worker objective legitimately requires missing scoped files or dependent tasks, choose REPLAN: the controller will plan the unfinished batch with fresh validated scopes, preserve previous commits and enforce protection. Choose MANUAL for real permission, protected-path, quota, or environment decisions. No direct dispatch.`,
           { target: j.id, supervisorReport: r }
         );
         const er = await progress(
           ej,
           ls,
-          (rep) => must(rep.status === 'DONE' && ['RETRY', 'WAIT', 'ESCALATE', 'MANUAL'].includes(rep.decision) && str(rep.reason) && typeof rep.advice === 'string', 'Invalid escalation advice'),
+          (rep) => must(rep.status === 'DONE' && ['RETRY', 'WAIT', 'ESCALATE', 'MANUAL', 'REPLAN'].includes(rep.decision) && str(rep.reason) && typeof rep.advice === 'string', 'Invalid escalation advice'),
           true
         );
         if (!er) return;
@@ -606,11 +644,23 @@ export async function engine(store, s, cfg, opts = {}) {
           } else note(`Lead advice: ${lr.reason}`);
           return;
         }
-        j.supervisedAttempt = j.attempt;
-        save('supervisor-escalated', { id: j.id, decision: er.decision });
-        if (er.decision === 'RETRY') {
-          try { retry(j, listAgents(), 'strategist advice', er.advice); } catch (e) { note(`${j.id}: ${e.message}`); }
-        } else note(`Higher-tier advice: ${er.reason}`);
+        if (er.decision === 'REPLAN' && j.kind === 'worker' && cfg.autoScopeReplan !== false) {
+          try {
+            requestScopeReplan(s, cfg, j.id, 'strategist');
+            j.supervisedAttempt = j.attempt;
+            save('scope-replan-requested', { target: j.id, source: 'strategist' });
+          } catch (e) {
+            j.supervisedAttempt = j.attempt;
+            save('supervisor-escalated', { id: j.id, decision: er.decision });
+            note(`Scope replan requires attention: ${e.message}`);
+          }
+        } else {
+          j.supervisedAttempt = j.attempt;
+          save('supervisor-escalated', { id: j.id, decision: er.decision });
+          if (er.decision === 'RETRY') {
+            try { retry(j, listAgents(), 'strategist advice', er.advice); } catch (e) { note(`${j.id}: ${e.message}`); }
+          } else note(`Higher-tier advice: ${er.reason}`);
+        }
         return;
       }
       j.supervisorCountAttempt = j.attempt;
@@ -666,13 +716,29 @@ export async function engine(store, s, cfg, opts = {}) {
           must(a, 'Unknown agent');
           must(await gate(ls), 'Quota/paused gate not met');
           if (a.mode !== 'headless') await provision(s, a, save, { rebind: true });
+        } else if (c.action === 'replan-task') {
+          if (requestScopeReplan(s, cfg, c.target, 'operator')) {
+            save('scope-replan-requested', { target: c.target, source: 'operator' });
+          }
         } else if (c.action === 'escalate-task') {
           const j = s.jobs[c.target];
           must(j && j.kind === 'worker' && ['intent', 'sent', 'pending'].includes(j.status), 'Only an unaccepted worker job can be escalated');
           const oldAgent = agent(j.agent);
+          must(!detectScopeConflict(j, readReport(j), s.protectedPaths || []), 'Changing workers cannot resolve scope/dependency conflicts; use recover replan-task instead');
           must(oldAgent && ready(lookup(oldAgent, ls)), 'Current worker must be verified idle before escalation');
           must(await gate(ls), 'Quota/paused gate not met');
-          const escAgent = await createEscalationAgent(s, cfg, oldAgent, 'strategist', save, opts.profiles);
+          const targetRole = cfg.roles.strategist || cfg.roles.lead;
+          const existingEsc = s.agents.find(
+            (x) =>
+              x.role === 'worker' &&
+              x.escalatedFrom &&
+              x.name !== oldAgent.name &&
+              sameWorktree(x, oldAgent) &&
+              x.provider === targetRole.provider &&
+              !activeFor(x.name) &&
+              ready(lookup(x, ls))
+          );
+          const escAgent = existingEsc || (await createEscalationAgent(s, cfg, oldAgent, 'strategist', save, opts.profiles));
           j.escalatedFromAgent = oldAgent.name;
           j.agent = escAgent.name;
           j.status = 'pending';
@@ -681,7 +747,7 @@ export async function engine(store, s, cfg, opts = {}) {
           delete j.issueAt;
           delete j.issueKind;
           delete j.blockedSince;
-          save('task-escalated', { id: j.id, from: oldAgent.name, to: escAgent.name, provider: escAgent.provider });
+          save('task-escalated', { id: j.id, from: oldAgent.name, to: escAgent.name, provider: escAgent.provider, reused: Boolean(existingEsc) });
         }
       } catch (e) {
         result = `Rejected: ${e.message}`;
@@ -716,12 +782,41 @@ export async function engine(store, s, cfg, opts = {}) {
       requestReady = str(r.objective) && Array.isArray(r.acceptance) && r.acceptance.length > 0;
     } catch {}
     const intake = (s.stage === 'INTRO' && !requestReady) || s.stage === 'PROVISION';
-    const exempt = intake || officiallyAssigned || Date.now() < (s.leadConsultUntil || 0);
-    if (exempt || l?.agent_status !== 'working') {
-      if (s.leadUnexpectedSince) {
+    // Clear legacy Lead-guard pause strings so they do not mask real project blockers.
+    if (s.paused?.startsWith('Lead outside authorized job:')) {
+      s.paused = null;
+      save('legacy-lead-attention-cleared');
+    }
+    if (l?.agent_status !== 'working') {
+      if (s.leadUnexpectedSince || s.leadIdleStopRequested || s.leadDirectUntil || s.leadAttention) {
         delete s.leadUnexpectedSince;
         delete s.leadIdleStopRequested;
+        delete s.leadDirectUntil;
+        delete s.leadAttention;
         save('lead-idle-guard-cleared');
+      }
+      return;
+    }
+    // Grant one bounded direct read-only consultation window when the user focuses Lead.
+    // Quota and manual-pause gates stay completely independent and take precedence.
+    if (
+      !intake &&
+      !officiallyAssigned &&
+      cfg.leadDirectConsult !== false &&
+      l.focused === true &&
+      !s.leadDirectUntil &&
+      !s.leadIdleStopRequested
+    ) {
+      s.leadDirectUntil = Date.now() + (cfg.leadDirectConsultMinutes ?? 20) * 60000;
+      save('lead-focused-consult-window', { until: s.leadDirectUntil });
+    }
+    const exempt = intake || officiallyAssigned || Date.now() < Math.max(s.leadConsultUntil || 0, s.leadDirectUntil || 0);
+    if (exempt) {
+      if (s.leadUnexpectedSince || s.leadIdleStopRequested || s.leadAttention) {
+        delete s.leadUnexpectedSince;
+        delete s.leadIdleStopRequested;
+        delete s.leadAttention;
+        save('lead-consult-authorized');
       }
       return;
     }
@@ -732,9 +827,10 @@ export async function engine(store, s, cfg, opts = {}) {
     }
     if (Date.now() - s.leadUnexpectedSince > cfg.leadIdleGraceSeconds * 1000 && !s.leadIdleStopRequested) {
       s.leadIdleStopRequested = true;
+      s.leadAttention = 'Lead outside authorized job: soft stop requested. Use lead-consult for intentional consultation.';
       save('lead-idle-guard-interrupt', { agent: a.name });
       try { sendSoftInterrupt(a.name); } catch {}
-      note('Lead outside authorized job: soft stop requested. Use lead-consult for intentional consultation.');
+      console.log(`LEAD: ${s.leadAttention}`);
     }
   }
 
@@ -743,9 +839,20 @@ export async function engine(store, s, cfg, opts = {}) {
       (j) => j.agent === name && ['pending', 'intent', 'sent'].includes(j.status) && !['intro', 'final'].includes(j.kind)
     );
 
+  const treeAvailable = (a, ls) => !s.agents.some((other) =>
+    other.name !== a.name &&
+    sameWorktree(a, other) &&
+    (activeFor(other.name) || !ready(lookup(other, ls)))
+  );
+  const safeWorker = (a, ls) =>
+    !a.escalatedFrom &&
+    !activeFor(a.name) &&
+    treeAvailable(a, ls) &&
+    (!fs.existsSync(a.cwd) || canUseWorkerBase(s, a));
+
   async function workerFor(task, ls) {
     const compatible = s.agents.filter(
-      (a) => a.role === 'worker' && a.assignedProfile === task.profile && !activeFor(a.name)
+      (a) => a.role === 'worker' && a.assignedProfile === task.profile && safeWorker(a, ls)
     );
     for (const a of compatible) {
       if (a.mode === 'headless') {
@@ -767,11 +874,18 @@ export async function engine(store, s, cfg, opts = {}) {
         return a;
       }
     }
-    if (s.agents.filter((a) => a.role === 'worker').length < cfg.maxWorkers && (await gate(ls))) {
+    if (s.agents.filter((a) => a.role === 'worker' && !a.escalatedFrom).length < cfg.maxWorkers && (await gate(ls))) {
       return await createWorker(s, cfg, task.profile, save);
     }
     const replace = s.agents.find(
-      (a) => a.role === 'worker' && a.assignedProfile !== task.profile && !activeFor(a.name) && ready(lookup(a, ls)) && clean(a.cwd)
+      (a) =>
+        a.role === 'worker' &&
+        a.assignedProfile !== task.profile &&
+        safeWorker(a, ls) &&
+        ready(lookup(a, ls)) &&
+        fs.existsSync(a.cwd) &&
+        clean(a.cwd) &&
+        git(a.cwd, 'branch', '--show-current') === a.branch
     );
     if (replace && (await gate(ls))) {
       return await reprofileWorker(s, replace, cfg, task.profile, save);
@@ -1040,7 +1154,7 @@ export async function engine(store, s, cfg, opts = {}) {
           'plan',
           role('strategist'),
           s.candidate,
-          `Plan only phase ${JSON.stringify(p)}. Choose workerCount optimally (1..${cfg.maxWorkers}) and a dependency DAG. Use exact repo-relative scopes. Split tasks into small independently committable changes; declare dependencies for overlapping scopes. Profiles: ${JSON.stringify(cfg.workerProfiles.map((x) => ({ id: x.id, model: x.model, effort: x.variant || x.effort || 'provider-default' })))}. Review prior findings in controller state. Reuse existing symbols via code memory. No implementation or direct dispatch.`
+          `Plan only phase ${JSON.stringify(p)}. Choose workerCount optimally (1..${cfg.maxWorkers}) and a dependency DAG. Use exact repo-relative scopes. Split tasks into small independently committable changes; declare dependencies for overlapping scopes. Include all affected production files, integration points, and caller tests in declared scopes. For parallel UI or feature slices, explicitly assign a task to wire every component, route, stylesheet, and script into the real application before final smoke validation. Tests-only scopes must not be assigned integration edits. Profiles: ${JSON.stringify(cfg.workerProfiles.map((x) => ({ id: x.id, model: x.model, effort: x.variant || x.effort || 'provider-default' })))}. Review prior findings in controller state. Reuse existing symbols via code memory. No implementation or direct dispatch.`
         );
         const r = await progress(j, ls, (rep) => {
           must(rep.status === 'DONE' && candidate() === j.inputSha, 'Plan changed candidate');
@@ -1071,6 +1185,7 @@ export async function engine(store, s, cfg, opts = {}) {
           if (t.integrated) continue;
           const j = s.jobs[t.jobId];
           if (!j) continue;
+          if (s.replanRequest && (j.id === s.replanRequest.target || j.status === 'pending' || (j.status !== 'accepted' && readReport(j)?.status !== 'DONE'))) continue;
           const a = agent(j.agent);
           const r = await progress(j, ls, (rep) => verifyWorker(s, j, a, rep));
           if (r && (await mergeTask(j, ls))) {
@@ -1092,7 +1207,44 @@ export async function engine(store, s, cfg, opts = {}) {
           }
         }
         if (tasks.every((t) => t.integrated)) {
+          delete s.replanRequest;
           move('REVIEW_PREP');
+          continue;
+        }
+        if (s.replanRequest) {
+          const fresh = listAgents();
+          // Wait for running workers to stop and integrate already-approved work.
+          const remaining = snapshotUnfinished(s, {
+            lookup: (a) => lookup(a, fresh),
+            isReady: ready,
+            readReport,
+            reportFile,
+          });
+          const strategist = role('strategist');
+          const remainingIds = new Set(tasks.filter((t) => !t.integrated).map((t) => t.jobId));
+          const auxiliaryBusy = Object.values(s.jobs).some(
+            (j) =>
+              auxiliary(j) &&
+              remainingIds.has(j.target) &&
+              ['intent', 'sent'].includes(j.status) &&
+              !ready(lookup(agent(j.agent), fresh))
+          );
+          if (!remaining || auxiliaryBusy || !ready(lookup(strategist, fresh))) {
+            note('Scope replan queued; waiting for verified idle workers and completed advice.');
+            await sleep(opts.pollMs || 1500);
+            continue;
+          }
+          checkHead();
+          const req = s.replanRequest;
+          store.backup(`before-scope-replan-${req.phase}-r${s.revision}-n${req.number}`);
+          s.replan = {
+            ...req,
+            revision: s.revision,
+            candidate: s.candidate,
+            remaining,
+            phaseAcceptance: phase().acceptance,
+          };
+          move('RECOVERY_PLAN');
           continue;
         }
         let active = tasks.filter((t) => !t.integrated && s.jobs[t.jobId]).length;
@@ -1102,21 +1254,56 @@ export async function engine(store, s, cfg, opts = {}) {
           const a = await workerFor(t, listAgents());
           if (!a) break;
           checkHead();
-          must(clean(a.cwd) && git(a.cwd, 'branch', '--show-current') === a.branch, 'Worker worktree not clean or on unexpected branch');
-          if (head(a.cwd) !== s.candidate) git(a.cwd, 'merge', '--ff-only', s.candidate);
+          const freshLs = listAgents();
+          must(ready(lookup(a, freshLs)) && treeAvailable(a, freshLs), 'Worker or shared worktree not verified idle');
+          prepareWorkerBase(s, a, save, () => projection(s));
           must(head(a.cwd) === s.candidate, 'Worker worktree baseline mismatch');
+          const recoveryEvidence = buildRecoveryEvidence(s, t);
           const j = createJob(
             t.jobId,
             'worker',
             a,
             s.candidate,
-            `Implement only assigned task ${JSON.stringify(t)}. Read the code-memory index and local source first; reuse existing symbols and check interfaces. Commit each change locally with exact trailers from job.trailers on EVERY commit. Report tests honestly, including unrun integration-only checks. Do not dispatch other agents or modify other worktrees.`,
-            { phase: phase().id, scope: t.scope, task: t.id }
+            `Implement only assigned task ${JSON.stringify(t)}. Read the code-memory index and local source first; reuse existing symbols and check interfaces. Commit each change locally with exact trailers from job.trailers on EVERY commit. Report tests honestly, including unrun integration-only checks. Do not dispatch other agents or modify other worktrees. If recoveryEvidence is present, inspect the preserved commits read-only (git show); reuse only relevant scoped content in NEW commits with the current job trailers. Never merge or cherry-pick a mixed old commit. Verify real application integration, not only an isolated preview or mock.`,
+            {
+              phase: phase().id,
+              scope: t.scope,
+              task: t.id,
+              ...(recoveryEvidence.length ? { recoveryEvidence } : {}),
+            }
           );
           await dispatch(j, listAgents());
           active++;
         }
         await supervise(listAgents());
+      } else if (s.stage === 'RECOVERY_PLAN') {
+        checkHead();
+        const rec = s.replan;
+        must(rec && rec.candidate === s.candidate && rec.phase === phase().id, 'Recovery plan state/candidate mismatch');
+        const id = `p-${rec.phase}-r${rec.revision}-replan${rec.number}-plan`;
+        const j = createJob(
+          id,
+          'plan',
+          role('strategist'),
+          s.candidate,
+          `Replan ONLY the unfinished batch for the current phase from this exact candidate. Preserve integrated tasks and previous review evidence. Read the recovery data in the job JSON and reports as evidence. Create small dependency-ordered corrective and validation tasks with exact scopes for every needed production caller, route, template, script, configuration, and regression test. Do not assume that a tests-only task can fix production code. Map every oldTask to newTasks in coverage (IDs). Include all remaining objectives and phase acceptance; do not redo integrated work except narrowly required corrections. Do not edit, dispatch, merge, change protected paths, or weaken acceptance. Reuse preserved commits by reading them, not merging mixed or out-of-scope commits. Profiles: ${JSON.stringify(cfg.workerProfiles.map((x) => ({ id: x.id, model: x.model })))}.`,
+          { recoveryPlan: true, recovery: rec }
+        );
+        const r = await progress(j, ls, (rep) => {
+          must(candidate() === j.inputSha, 'Recovery plan changed candidate');
+          validateRecoveryPlan(s, cfg, rep);
+        });
+        if (r) {
+          installRecoveryPlan(s, cfg, r);
+          save('scope-replanned', {
+            phase: rec.phase,
+            number: rec.number,
+            planJob: id,
+            tasks: s.batch.tasks.map((t) => ({ id: t.id, scope: t.scope, dependsOn: t.dependsOn })),
+          });
+          continue;
+        }
+        await supervise(ls);
       } else if (s.stage === 'REVIEW_PREP') {
         checkHead();
         const baseIdx = readJson(path.join(memoryDir, `phase-${phase().id}-base.json`));

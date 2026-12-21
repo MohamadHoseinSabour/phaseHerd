@@ -76,7 +76,9 @@ async function runDashboardCase(reportLanguage, expectedDir) {
     const authState = await fetch(`${base}/state`, { headers: { 'X-Local-Token': token } });
     assert.equal(authState.status, 200);
     const bodyText = await authState.text();
-    assert.equal(JSON.parse(bodyText).stage, 'WORK');
+    const parsed = JSON.parse(bodyText);
+    assert.equal(parsed.stage, 'WORK');
+    assert.ok(parsed.statusSummary && typeof parsed.statusSummary.code === 'string');
     assert.ok(!bodyText.includes('SECRET_PROMPT_SHOULD_NOT_LEAK'));
 
     // Unauthorized POST /control must be rejected
@@ -95,7 +97,7 @@ async function runDashboardCase(reportLanguage, expectedDir) {
     });
     assert.equal(badOrigin.status, 403);
 
-    // Authorized POST /control queues command
+    // Authorized POST /control queues command (including replan-task)
     const goodCtrl = await fetch(`${base}/control`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: base, 'X-Local-Token': token },
@@ -103,6 +105,14 @@ async function runDashboardCase(reportLanguage, expectedDir) {
     });
     assert.equal(goodCtrl.status, 200);
     assert.equal(db.pending()[0].action, 'pause');
+
+    const replanCtrl = await fetch(`${base}/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: base, 'X-Local-Token': token },
+      body: JSON.stringify({ action: 'replan-task', target: 'j1' }),
+    });
+    assert.equal(replanCtrl.status, 200);
+    assert.ok(db.pending().some((c) => c.action === 'replan-task' && c.target === 'j1'));
   } finally {
     if (child) {
       child.kill('SIGTERM');

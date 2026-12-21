@@ -2,6 +2,29 @@
 
 All notable changes to PhaseHerd are documented in this file.
 
+## [1.0.1] — 2026-12-22
+
+Reliability & Recovery release resolving systemic scope-blocker stalls, unnecessary Lead Idle Guard interruptions, worker escalation pool leaks, misleading CLI argument errors, and unsafe upgrade edges.
+
+### Added
+- **Adaptive Task Replanning (`src/recovery.mjs`)**: Controller-managed `RECOVERY_PLAN` stage and `phaseherd recover replan-task <job-id>` command (plus dashboard `Replan` action). Preserves integrated tasks, review revisions, Git history, branches, SQLite checkpoints, and audit logs while letting the Strategist produce a coverage-verified recovery plan for unfinished tasks only.
+- **Automatic Strategist `REPLAN` advice**: For legitimate scope or dependency conflicts (excluding protected paths, quota, permission, and environment blockers), the Strategist may return `REPLAN` bounded by `maxScopeReplansPerPhase` (default `2`, independent of review rounds).
+- **Deterministic blocker & status classification** (`classifyBlocker`, `detectScopeConflict`, `summarizeRunStatus`): Distinguishes working, waiting for dependencies, quota reserve, task recovery, task replanning, verification, independent review, user authorization, and environment prerequisites. Separates `leadAttention` from `paused` / `projectBlocker`.
+- **Bounded direct Lead consultation** (`leadDirectConsult`, default `true`; `leadDirectConsultMinutes`, default `20`): Grants one bounded read-only consultation turn when the user focuses Tech Lead without disabling quota enforcement, manual pause, or explicit `recover lead-consult`.
+- **Recovery evidence & branch preservation**: Clean divergent worker branches are preserved under their original refs with durable `baseSwitch` intent before switching to a new candidate-based branch; dirty or unexpected branches are never reset or cleaned. Replanned worker jobs receive `recoveryEvidence` pointing to preserved commits read-only (`git show`).
+- **Safe in-place `kit` upgrade migration**: When resuming a stopped v1.0.0 run under v1.0.1, the controller backs up SQLite (`before-kit-upgrade-<seq>`) and updates `s.kit` and `manifest.json` under the run lock without creating a new run or touching approved phases.
+- **Regression test suites** (`tests/recovery.mjs`, `tests/recovery-engine.mjs`) covering scope-conflict detection, operator & automatic replanning, protected-path overlap rejection, real Git branch preservation, interrupted branch-switch resume, SQLite checkpoints, UTF-8/BOM Persian round-trips, v1.0.0 config compatibility, dashboard controls, and malformed CLI arguments.
+
+### Changed
+- **Protected-path overlap checks (`src/plan.mjs`)**: Uses `overlap()` instead of `scoped()` so parent directories containing protected paths are rejected during both planning and Fast Fix validation.
+- **Fast Fix strictness (`src/plan.mjs`, `roles/reviewer.md`)**: Requires explicit `scopeComplete: true` on review findings; incomplete or uncertain scopes route to Strategist `PLAN`.
+- **Scope vs. protected-path error reporting (`src/engine.mjs`)**: `verifyWorker` reports protected-path violations separately from ordinary out-of-scope edits, listing exact offending paths.
+- **Agent escalation & reuse (`src/engine.mjs`, `src/provision.mjs`)**: Rejects `escalate-task` and blind retries on scope/dependency conflicts, prevents concurrent modifications to the same worktree (`treeAvailable`), excludes escalated agents from `maxWorkers` slot counts, and reuses idle escalated agents on the same worktree instead of accumulating duplicates.
+- **CLI argument validation (`src/cli.mjs`)**: Validates all value-taking flags (`--project`, `--preset`, `--config`, `--export`, `--import`, `--import-v3`, `--target`) and `recover` actions/targets before running commands, preventing raw `ERR_INVALID_ARG_TYPE` errors such as `Received type boolean (true)`.
+- **Atomic installer refresh (`install/install.ps1`, `install/install.sh`)**: Defaults to `1.0.1` and uses backup-swap when refreshing an existing identical version directory.
+- **Prompt guidance** (`roles/lead.md`, `roles/strategist.md`, `roles/worker.md`, `roles/reviewer.md`): Clarified operator consultation, scope/dependency blockers, recovery evidence handling, and production route verification.
+- **Windows Codex & Herdr fixes** (included from post-v1.0.0 `main`): Verified `xhigh` reasoning effort, multi-account Codex profile discovery, Windows process-tree cleanup and transient quota-timeout retry, non-JSON `pane run` handling, and `pane-created` recognition before idle guard.
+
 ## [1.0.0] — 2026-12-21
 
 Transformed from `Herdr-Team-V3` into a reusable, provider-agnostic, open-source project.

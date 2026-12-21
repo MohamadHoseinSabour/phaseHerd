@@ -59,3 +59,12 @@ If `verificationCommands` is empty, `FINAL_VERIFY` intentionally pauses and refu
 
 - `strict`: Every active primary provider must return reliable percentage telemetry above `stopRemainingPercent` (default `5%`) and `dispatchRemainingPercent` (default `8%`). Missing/unknown telemetry fails closed.
 - `conservative`: Enforces `5%` / `8%` strictly on providers that expose percentage telemetry, and applies bounded retries + timeouts on providers that do not (such as Claude Code). Never enables paid fallback or account rotation.
+
+## Recovery & Lead Consultation Options (v1.0.1, optional & backward-compatible)
+
+Existing v1.0.0 `.phaseherd/config.json` files continue to validate without changes. You may optionally customize:
+
+- `autoScopeReplan` (boolean, default `true`): Allow Strategist `REPLAN` advice to trigger a validated recovery plan for legitimate scope or dependency blockers.
+- `maxScopeReplansPerPhase` (integer `1..5`, default `2`): Maximum recovery replans per phase, independent of review rounds.
+- `leadDirectConsult` (boolean, default `true`): Grant one bounded read-only consultation window when the user focuses Tech Lead. Set to `false` to require explicit `recover lead-consult` windows only.
+- `leadDirectConsultMinutes` (integer `1..60`, default `20`): Duration of each focus-based direct consultation turn. Quota and manual-pause gates always take precedence.
