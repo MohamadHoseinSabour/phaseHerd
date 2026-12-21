@@ -32,6 +32,8 @@ try {
   else if (a[0] === 'pane' && a[1] === 'run') {
     const x = record.panes.find(q => q.pane_id === a[2]);
     x.agent = a[3].startsWith('codex') ? 'codex' : a[3].startsWith('agy') ? 'agy' : a[3].startsWith('claude') ? 'claude' : 'opencode';
+    write();
+    process.exit(0); // Match real Herdr 0.9.5 non-JSON output for pane run.
   }
   else if (a[0] === 'agent' && a[1] === 'list') result.agents = record.panes.filter(x => x.agent);
   else if (a[0] === 'agent' && a[1] === 'rename') {

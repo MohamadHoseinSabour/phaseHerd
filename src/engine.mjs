@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { atomicWrite, clean, git, head, must, readJson, resolveBin, sleep, spawnArgsFor } from './core.mjs';
-import { herdrCall, listAgents, liveFor, ready, readVisible, sendPrompt, sendSoftInterrupt } from './herdr.mjs';
+import { herdrExec, listAgents, liveFor, ready, readVisible, sendPrompt, sendSoftInterrupt } from './herdr.mjs';
 import { evaluateQuotaGate, probeQuotas } from './quota.mjs';
 import { buildFastFixPlan, phasePlan, reviewSlices, roadmap, scoped, shaOK, str } from './plan.mjs';
 import { createEscalationAgent, createWorker, ensureTree, projection, provision, reprofileWorker } from './provision.mjs';
@@ -982,7 +982,7 @@ export async function engine(store, s, cfg, opts = {}) {
         s.candidate = candidate();
         updateMemory();
         move('INTRO');
-        try { herdrCall('workspace', 'focus', s.workspaceId); } catch {}
+        try { herdrExec('workspace', 'focus', s.workspaceId); } catch {}
       } else if (s.stage === 'INTRO') {
         const j = createJob(
           'intro',

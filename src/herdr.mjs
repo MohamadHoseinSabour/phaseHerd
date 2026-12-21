@@ -8,6 +8,25 @@ export function herdrBin(env = process.env) {
   return resolveBin('herdr', env);
 }
 
+export function herdrExec(...args) {
+  const opts = args.length && typeof args[args.length - 1] === 'object' && !Array.isArray(args[args.length - 1])
+    ? args.pop()
+    : {};
+  const raw = run('herdr', args, opts);
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, raw: '' };
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed.error) throw Error(`Herdr ${args.slice(0, 2).join(' ')} failed: ${parsed.error?.message || 'error'}`);
+      return parsed.result || parsed;
+    } catch (e) {
+      if (e.message.startsWith('Herdr ')) throw e;
+    }
+  }
+  return { ok: true, raw: trimmed };
+}
+
 export function herdrCall(...args) {
   const opts = args.length && typeof args[args.length - 1] === 'object' && !Array.isArray(args[args.length - 1])
     ? args.pop()
@@ -82,7 +101,7 @@ export function listAgents() {
 }
 
 export function sendSoftInterrupt(agentName) {
-  return herdrCall('agent', 'send-keys', agentName, 'esc');
+  return herdrExec('agent', 'send-keys', agentName, 'esc');
 }
 
 export function sendPrompt(agentName, text) {

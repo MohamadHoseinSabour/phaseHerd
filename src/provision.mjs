@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWrite, clean, git, head, sleep } from './core.mjs';
-import { herdrCall, listAgents, liveFor, ready } from './herdr.mjs';
+import { herdrCall, herdrExec, listAgents, liveFor, ready } from './herdr.mjs';
 import { getProvider } from './providers/index.mjs';
 import { loadProfiles, resolveRoleProfile } from './config.mjs';
 
@@ -105,20 +105,17 @@ export async function provision(s, a, save, { rebind = false, rotate = false } =
     save('rotation-intent', { agent: a.name });
   }
   const old = list.find((x) => x.pane_id === a.paneId);
-  if (old && !ready(old)) throw Error(`Old pane is not safely idle: ${a.label}`);
   if (a.provision === 'intent' && !a.paneId) {
     throw Error(`Uncertain pane creation for ${a.label}; inspect manually to avoid duplicate sessions.`);
   }
   if (a.paneId && a.provision === 'started' && !rebind) {
     throw Error(`Session missing or changed for ${a.label}; request explicit rebind.`);
   }
-  if (a.paneId && old) {
-    herdrCall('agent', 'rename', a.paneId, `${a.name}-retired-${Date.now()}`);
-  }
+  // Finish recognizing an already-created pane before applying retirement/rebind checks.
   if (a.paneId && a.provision === 'pane-created' && !rebind) {
     const l = list.find((x) => x.pane_id === a.paneId && x.agent === a.expected);
     if (l?.terminal_id) {
-      herdrCall('agent', 'rename', a.paneId, a.name);
+      if (l.name !== a.name) await renameAgentWithRetry(a.paneId, a.name);
       a.terminalId = l.terminal_id;
       a.provision = 'started';
       delete a.reprofilePending;
@@ -127,6 +124,10 @@ export async function provision(s, a, save, { rebind = false, rotate = false } =
       return;
     }
     throw Error(`Pane exists but startup is uncertain for ${a.label}; complete trust/sign-in then rebind if necessary.`);
+  }
+  if (old && !ready(old)) throw Error(`Old pane is not safely idle: ${a.label}`);
+  if (a.paneId && old) {
+    await renameAgentWithRetry(a.paneId, `${a.name}-retired-${Date.now()}`);
   }
 
   const envFlags = [
@@ -157,7 +158,7 @@ export async function provision(s, a, save, { rebind = false, rotate = false } =
   if (!s.workspaceId && a.role === 'lead') {
     r = herdrCall('workspace', 'create', '--cwd', a.cwd, '--label', `${path.basename(s.project)} ${s.runId}`, ...envFlags, '--focus');
     s.workspaceId = r.workspace.workspace_id;
-    herdrCall('tab', 'rename', r.tab.tab_id, a.label);
+    try { herdrExec('tab', 'rename', r.tab.tab_id, a.label); } catch {}
   } else {
     if (!s.workspaceId) throw Error('Missing workspace identity');
     r = herdrCall('tab', 'create', '--workspace', s.workspaceId, '--cwd', a.cwd, '--label', a.label, ...envFlags, '--no-focus');
@@ -169,14 +170,14 @@ export async function provision(s, a, save, { rebind = false, rotate = false } =
   save('pane-created', { agent: a.name, pane: a.paneId });
   projection(s);
 
-  herdrCall('pane', 'run', a.paneId, resumeCommandOrDefault(a));
+  herdrExec('pane', 'run', a.paneId, resumeCommandOrDefault(a));
 
   // Startup may require manual user trust/auth. Never auto-approve permissions.
   for (let i = 0; i < 30; i++) {
     list = listAgents();
     const l = list.find((x) => x.pane_id === a.paneId && x.agent === a.expected);
     if (l?.terminal_id) {
-      herdrCall('agent', 'rename', a.paneId, a.name);
+      if (l.name !== a.name) await renameAgentWithRetry(a.paneId, a.name);
       a.terminalId = l.terminal_id;
       a.provision = 'started';
       delete a.reprofilePending;
@@ -187,6 +188,19 @@ export async function provision(s, a, save, { rebind = false, rotate = false } =
     await sleep(1000);
   }
   throw Error(`Agent not recognized by Herdr: ${a.label}; complete startup/trust prompts manually.`);
+}
+
+async function renameAgentWithRetry(paneId, newName) {
+  let lastErr;
+  for (let i = 0; i < 4; i++) {
+    try {
+      return herdrExec('agent', 'rename', paneId, newName);
+    } catch (e) {
+      lastErr = e;
+      await sleep(750);
+    }
+  }
+  throw lastErr;
 }
 
 function resumeCommandOrDefault(a) {
