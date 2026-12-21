@@ -48,7 +48,8 @@ Commands:
   init                      Initialize PhaseHerd in the current Git repository
   doctor                    Validate OS, runtime, Git, Herdr, providers, auth, and models
   configure                 Interactive setup, presets, export/import, or V3 config migration
-  start [--check|--new]     Run preflight (--check) or start the workflow controller
+  start [--check|--new]     Auto-launch Herdr if needed, preflight, and start controller
+  launch                    Initialize (if needed), auto-launch Herdr, and start controller
   status                    Show current run stage, phase, quota, jobs, and commands
   pause                     Queue a soft pause request for the active controller
   resume                    Clear pause flag and resume the controller
@@ -125,6 +126,22 @@ export async function main(argv = process.argv.slice(2)) {
         checkOnly: Boolean(flags.check),
         resume: Boolean(flags.resume),
         fresh: Boolean(flags.new),
+        launchHerdr: !flags['no-launch-herdr'],
+      });
+      return;
+
+    case 'launch':
+      await initProject({
+        projectDir,
+        preset: typeof flags.preset === 'string' ? flags.preset : null,
+        configFile: typeof flags.config === 'string' ? flags.config : null,
+        nonInteractive: Boolean(flags['non-interactive']),
+      });
+      await startWorkflow({
+        projectDir,
+        resume: Boolean(flags.resume),
+        fresh: Boolean(flags.new),
+        launchHerdr: true,
       });
       return;
 

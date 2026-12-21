@@ -27,6 +27,8 @@
     Run initialization without interactive prompts (requires -Preset or existing config).
 .PARAMETER Preset
     Preset to pass to `phaseherd init` when -NonInteractive is set.
+.PARAMETER Launch
+    Auto-launch Herdr (with UTF-8 / Windows Terminal if available) and run `phaseherd start` after setup.
 .PARAMETER DryRun
     Inspect prerequisites and print planned actions without writing files.
 #>
@@ -41,6 +43,7 @@ param(
     [switch]$SkipDoctor,
     [switch]$NonInteractive,
     [string]$Preset = "",
+    [switch]$Launch,
     [switch]$DryRun
 )
 
@@ -236,7 +239,17 @@ try {
         & node @initArgs
     }
 
-    Write-Step "Done. Open a new terminal (or use $shimCmd) to run 'phaseherd start'."
+    if ($Launch) {
+        if (-not $pre.HerdrOk) {
+            Write-WarnLine "Cannot auto-launch Herdr because 'herdr' is not installed on PATH. Install from https://herdr.dev"
+        } else {
+            Write-Step "Launching PhaseHerd (auto-starts Herdr with UTF-8 if not already running)..."
+            & node $entryScript start --project $projectDir
+            exit $LASTEXITCODE
+        }
+    }
+
+    Write-Step "Done. Open a new terminal (or use $shimCmd) and run 'phaseherd launch' to auto-start Herdr + PhaseHerd."
 } finally {
     if (Test-Path $tempDir) {
         Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -129,7 +129,12 @@ export async function provision(s, a, save, { rebind = false, rotate = false } =
     throw Error(`Pane exists but startup is uncertain for ${a.label}; complete trust/sign-in then rebind if necessary.`);
   }
 
-  const envFlags = ['--env', `PHASEHERD_MANIFEST=${path.join(s.stateDir, 'manifest.json')}`];
+  const envFlags = [
+    '--env', `PHASEHERD_MANIFEST=${path.join(s.stateDir, 'manifest.json')}`,
+    '--env', 'PYTHONUTF8=1',
+    '--env', 'PYTHONIOENCODING=utf-8',
+    '--env', 'LANG=en_US.UTF-8',
+  ];
   for (const [k, v] of Object.entries(a.profileEnv || {})) {
     if (v != null && String(v).length > 0) envFlags.push('--env', `${k}=${v}`);
   }

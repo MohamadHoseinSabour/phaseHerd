@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { expandHome, gitSoft, head, normalizePathCmp, resolveBin, runSoft, win } from './core.mjs';
-import { detectHerdr, integrationStatus } from './herdr.mjs';
+import { checkHerdrBidiSupport, detectHerdr, integrationStatus } from './herdr.mjs';
 import { listProviders, listPrimaryProviders, getProvider } from './providers/index.mjs';
 import { PREFERRED_FREE_MODEL } from './providers/opencode.mjs';
 import { loadProfiles, loadProjectConfig, projectConfigPath, resolveRoleProfile, validateConfig } from './config.mjs';
@@ -118,7 +118,14 @@ export async function runDoctor({ projectDir = process.cwd(), env = process.env,
       'Herdr server connectivity',
       herdrInfo.connected ? STATUS.READY : STATUS.CONFIG_REQUIRED,
       herdrInfo.connected ? 'Connected to running Herdr server' : `Not reachable: ${herdrInfo.error}`,
-      herdrInfo.connected ? null : 'Launch Herdr in a terminal window (run: herdr).'
+      herdrInfo.connected ? null : 'Run `phaseherd start` (auto-launches Herdr with UTF-8) or start `herdr` manually.'
+    ));
+    const bidi = checkHerdrBidiSupport(env);
+    checks.push(checkItem(
+      'Herdr Persian/RTL BiDi transform',
+      bidi.supported ? STATUS.READY : STATUS.UNSUPPORTED,
+      bidi.reason,
+      bidi.supported ? 'Optional: add ui.pane_transforms = ["bidi"] to your Herdr config.toml.' : 'Use reportLanguage="fa" in phaseherd dashboard / final-report.html for shaped Persian RTL.'
     ));
   }
 

@@ -22,7 +22,7 @@ import {
   globalStateRoot,
   projectStateRoot,
 } from './store.mjs';
-import { detectHerdr, integrationStatus } from './herdr.mjs';
+import { detectHerdr, ensureHerdrRunning, integrationStatus } from './herdr.mjs';
 import { getProvider } from './providers/index.mjs';
 import { collectQuotaTargets, evaluateQuotaGate, probeQuotas } from './quota.mjs';
 import { initialAgents, projection } from './provision.mjs';
@@ -127,12 +127,19 @@ export async function preflightCheck(projectDir, cfg, profiles = loadProfiles())
   return baseline;
 }
 
-export async function startWorkflow({ projectDir = process.cwd(), checkOnly = false, resume = false, fresh = false } = {}) {
+export async function startWorkflow({ projectDir = process.cwd(), checkOnly = false, resume = false, fresh = false, launchHerdr = true } = {}) {
   const cfg = loadProjectConfig(projectDir);
   const profiles = loadProfiles();
   if (checkOnly) {
     await preflightCheck(projectDir, cfg, profiles);
     return;
+  }
+
+  if (launchHerdr) {
+    const hState = await ensureHerdrRunning();
+    if (hState.started) {
+      console.log(`Launched Herdr v${hState.info.version || 'unknown'} automatically with UTF-8.`);
+    }
   }
 
   const legacy = detectLegacyRuns(projectDir);

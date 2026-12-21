@@ -1,155 +1,185 @@
+<div dir="rtl">
+
 # PhaseHerd
 
-**Local-first, resilient, provider-agnostic multi-agent software development orchestrator built around [Herdr](https://herdr.dev).**
+**ارکستراتور چندایجنتی محلی، مقاوم و مستقل از Provider برای توسعه فازبندی‌شده نرم‌افزار روی [Herdr](https://herdr.dev)**
 
-PhaseHerd lets developers run an autonomous, phase-based AI development team inside any existing Git repository using isolated Git worktrees, deterministic scheduling, independent phase reviews, commit provenance, SQLite WAL state durability, and quota protection.
-
-> **Independent Open-Source Project**: PhaseHerd is not officially affiliated with, endorsed by, or sponsored by Herdr, OpenAI, Google, Anthropic, or OpenCode.
+> **پروژه مستقل متن‌باز**: PhaseHerd هیچ وابستگی رسمی به Herdr، OpenAI، Google، Anthropic یا OpenCode ندارد.
 >
-> **License**: Pending owner approval (recommended: MIT or Apache-2.0). Do not redistribute as licensed open-source software until the repository owner commits a `LICENSE` file.
+> **وضعیت لایسنس**: در انتظار تأیید مالک مخزن (پیشنهاد: `MIT` یا `Apache-2.0`). پیش از افزودن فایل `LICENSE` به‌عنوان نسخه مجاز بازنشر نشود.
 
 ---
 
-## Why PhaseHerd?
+## نصب و اجرای سریع با یک دستور (Windows)
 
-- **Provider-agnostic**: Configure **OpenAI Codex CLI**, **Google Antigravity CLI**, or **Anthropic Claude Code** for primary roles — with **OpenCode** free models for workers. A second paid account or installing every provider is never required.
-- **Deterministic orchestration**: Small phases, dependency-aware task DAGs, dynamic worker allocation (1–6), non-overlapping file scopes, and ordinary Git merges — controlled by deterministic code, not an idle LLM polling loop.
-- **Lead Idle Guard**: Prevents your high-reasoning Tech Lead from burning quota waiting for other agents.
-- **Independent phase gates**: Every phase undergoes independent review (with automatic slicing for large diffs) bound to an exact Git SHA before the next phase starts.
-- **Resilient & local-first**: Authoritative SQLite (WAL) state outside the tracked repository, durable checkpoints, targeted retries that preserve existing work, crash recovery, and a standalone heartbeat watchdog.
-- **Quota & cost protection**: 5% stop reserve / >8% dispatch buffer with deduplicated polling for shared accounts, fail-closed strict mode, explicit conservative mode for providers without percentage quota telemetry, and explicit free-model-only worker validation.
-- **Zero runtime dependencies**: Pure Node.js 24+ built-ins (including `node:sqlite`). No cloud services, containers, or external frameworks.
+ترمینال را در **ریشه مخزن Git پروژه خودتان** باز کنید و یکی از دستورهای زیر را اجرا کنید. این دستور نسخه `v1.0.0` را دانلود و با `SHA256SUMS.txt` راستی‌آزمایی می‌کند، `phaseherd` را نصب می‌کند، `doctor` و `init` را اجرا می‌کند و با `-Launch` خودش **Herdr (با UTF-8)** و **PhaseHerd** را اجرا می‌کند.
 
----
+### پیش‌نیازهای حداقلی
+- **Node.js 24+** (برای `node:sqlite` داخلی)
+- **Git** (مخزن با حداقل یک commit مبنا)
+- **[Herdr](https://herdr.dev)** نصب‌شده روی `PATH`
+- **[OpenCode](https://opencode.ai)** (برای Workerهای مدل رایگان)
+- **حداقل یکی از Providerهای اصلی**: `Codex CLI` یا `Antigravity CLI` یا `Claude Code`
 
-## Quick Start (Windows PowerShell — Primary Platform)
+*(نیازی به نصب همه Providerها، اکانت دوم Codex، دسترسی ادمین یا `gh` CLI نیست.)*
 
-### Minimum Requirements
-
-- **Node.js 24+** (uses built-in `node:sqlite`)
-- **Git** (repository with at least one baseline commit)
-- **[Herdr](https://herdr.dev)** installed and running
-- **[OpenCode](https://opencode.ai)** (for free-model workers)
-- **At least ONE primary agent CLI**:
-  - OpenAI Codex CLI (`codex`)
-  - Google Antigravity CLI (`agy`)
-  - Anthropic Claude Code (`claude`)
-
-### One-Command Installation (from versioned release `v1.0.0`)
-
-Open PowerShell inside your Git project root and run:
-
+### در PowerShell
 ```powershell
-# Download the versioned installer and inspect it before running (recommended):
-$v = "1.0.0"
-Invoke-WebRequest "https://github.com/MohamadHoseinSabour/phaseHerd/releases/download/v$v/install.ps1" -OutFile "$env:TEMP\phaseherd-install.ps1"
-powershell -ExecutionPolicy Bypass -File "$env:TEMP\phaseherd-install.ps1" -Version $v
+$v="1.0.0"; $f="$env:TEMP\phaseherd-install.ps1"; Invoke-WebRequest "https://github.com/MohamadHoseinSabour/phaseHerd/releases/download/v$v/install.ps1" -OutFile $f; powershell -ExecutionPolicy Bypass -File $f -Version $v -Launch
 ```
 
-The installer:
-1. Checks Node.js 24+, Git, Herdr, OpenCode, and primary providers (never installs system-wide software or requests admin privileges).
-2. Downloads `phaseherd-1.0.0.zip` and `SHA256SUMS.txt` from the versioned GitHub release (no `gh` CLI required).
-3. Verifies the archive SHA-256 checksum before extracting.
-4. Installs into `%LOCALAPPDATA%\PhaseHerd\versions\1.0.0\` and adds a user-level shim (`phaseherd.cmd`).
-5. Runs `phaseherd doctor` and guides you through `phaseherd init`.
-
-> **Note**: Until `v1.0.0` is published on GitHub Releases, you can run directly from a local clone with `node bin/phaseherd.mjs <command>` or package locally with `npm run package` and pass `-ArchivePath dist/phaseherd-1.0.0.zip -ChecksumsPath dist/SHA256SUMS.txt`.
-
-### Start a Workflow
-
-```powershell
-phaseherd doctor            # Validate environment, auth, integrations, free models
-phaseherd start --check     # Dry-run preflight (creates no Herdr workspace)
-phaseherd start             # Launch controller and agents in a new Herdr workspace
-phaseherd dashboard         # Open localhost-only dashboard (in a separate terminal)
+### در CMD
+```cmd
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$v='1.0.0'; $f=Join-Path $env:TEMP 'phaseherd-install.ps1'; Invoke-WebRequest ('https://github.com/MohamadHoseinSabour/phaseHerd/releases/download/v'+$v+'/install.ps1') -OutFile $f; & $f -Version $v -Launch"
 ```
+
+> اگر فقط می‌خواهید نصب و پیکربندی شود و فعلاً اجرا نشود، `-Launch` را حذف کنید. پس از نصب، هر بار فقط کافی است در ریشه پروژه اجرا کنید:
+> ```powershell
+> phaseherd launch
+> ```
+> این دستور خودش اگر Herdr باز نباشد، آن را با کدگذاری UTF-8 (و در صورت نصب بودن **Windows Terminal**) باز می‌کند، منتظر اتصال می‌ماند و کنترل‌کننده PhaseHerd را اجرا می‌کند.
+>
+> *(توجه: تا پیش از انتشار عمومی تگ `v1.0.0` در GitHub Releases، می‌توانید از کلون محلی با `node bin/phaseherd.mjs launch` استفاده کنید یا با `npm run package` و `-ArchivePath dist/phaseherd-1.0.0.zip -ChecksumsPath dist/SHA256SUMS.txt` نصب آفلاین انجام دهید.)*
 
 ---
 
-## CLI Commands
+## ورکفلوی PhaseHerd
 
-| Command | Description |
+نمودار زیر کل چرخه همکاری ایجنت‌ها و کنترل‌کننده قطعی را نشان می‌دهد:
+
+</div>
+
+```mermaid
+flowchart TD
+    U([User]) --> L1["INTRO — Tech Lead<br/>Record request.json & architecture"]
+    L1 -->|"Lead Idle Guard (esc)"| C["Deterministic Controller<br/>SQLite WAL + Quota Guard (5% / >8%) + Account Locks"]
+    C --> S1["ROADMAP — Strategist<br/>Small reviewable phases"]
+    S1 --> S2["PLAN — Strategist<br/>workerCount (1..6) + DAG + file scope"]
+    S2 --> W["WORK — OpenCode Free Workers<br/>Isolated Git worktrees (TUI or headless --variant)"]
+    W -->|"Verify author, trailers & scope"| M["Deterministic --no-ff Merge<br/>+ Incremental Code Memory"]
+    M --> RP["REVIEW_PREP<br/>Duplicate candidates + Diff slices"]
+    RP --> RS["REVIEW_SLICES (if large)<br/>Independent Reviewer"]
+    RS --> RV["REVIEW — Independent Reviewer<br/>Exact SHA + Tests + Dispositions"]
+    RV -->|"CHANGES_REQUIRED (<=2 scoped findings)"| FF["Fast Fix Task<br/>(skip Strategist PLAN)"]
+    FF --> W
+    RV -->|"CHANGES_REQUIRED (broad)"| S2
+    RV -->|"APPROVED"| PV["PHASE_VERIFY<br/>phaseChecks + Git tag + SQLite backup"]
+    PV -->|"Next phase"| S2
+    PV -->|"All phases done"| FV["FINAL_VERIFY<br/>User verificationCommands"]
+    FV --> F["FINAL — Tech Lead<br/>final-report.html (no push/merge)"]
+    F --> DONE([COMPLETE])
+
+    W -.->|"1st clean idle (no report)"| DR["Deterministic Retry<br/>(0 Supervisor tokens)"]
+    DR -.-> W
+    W -.->|"timeout / blocked / 2nd idle"| SUP["SUPERVISE — Event-Driven<br/>RETRY / WAIT / ESCALATE / MANUAL"]
+    SUP -.->|"ESCALATE"| ESC["Strategist -> Tech Lead<br/>(read-only advice)"]
+    W -.->|"manual operator approval"| ET["phaseherd recover escalate-task<br/>(keep worktree & commits)"]
+```
+
+<div dir="rtl">
+
+---
+
+## PhaseHerd چیکار می‌کند و چطور کار می‌کند؟
+
+به‌جای اینکه یک ایجنت گران‌قیمت همزمان هم کدنویسی کند، هم منتظر بماند، هم مرور کند و سهمیه را بسوزاند، PhaseHerd توسعه را به **نقش‌های تخصصی جداگانه** با یک **کنترل‌کننده قطعی محلی (Node.js 24+ بدون هیچ وابستگی خارجی)** می‌سپارد:
+
+1. **شروع (`INTRO`)**: فقط `Tech Lead` با شما صحبت می‌کند، هدف و معیارهای پذیرش را در `request.json` ثبت می‌کند و بلافاصله `idle` می‌شود.
+2. **فازبندی و DAG (`ROADMAP` / `PLAN`)**: `Strategist` پروژه را به فازهای کوچک تقسیم می‌کند و برای هر فاز تعداد بهینه `Worker` (۱ تا ۶)، وابستگی‌ها (DAG) و `scope` دقیق فایل‌ها را تعیین می‌کند.
+3. **اجرای ایزوله (`WORK`)**: `Worker`های رایگان OpenCode روی **Git Worktreeهای جدا** همزمان روی فایل‌های غیرمتداخل کار می‌کنند. کنترل‌کننده قبل از merge معمولی (`--no-ff`)، author، Git trailers، شاخه، scope و تمیزی worktree را بررسی می‌کند.
+4. **بازبینی مستقل (`REVIEW_PREP` / `REVIEW_SLICES` / `REVIEW`)**: یک نشست مستقل روی **SHA دقیق** کل diff فاز (یا sliceهای کوچک‌تر در تغییرات بزرگ)، تست‌ها و موارد تکراری حافظه کد را بررسی می‌کند.
+5. **گیت و Checkpoint (`PHASE_VERIFY`)**: تا فاز فعلی تأیید نشود، تگ محلی نخورد و backup سالم SQLite ساخته نشود، فاز بعدی شروع نمی‌شود.
+6. **تأیید نهایی (`FINAL_VERIFY` / `FINAL`)**: فقط دستورات تستی که شما صریحاً تعریف کرده‌اید اجرا می‌شوند (بدون shell) و گزارش نهایی HTML تولید می‌شود. هیچ `git push`، `reset --hard` یا merge به شاخه `main` خودکار انجام نمی‌شود.
+
+---
+
+## نقاط قوت و مزیتی که به کاربر می‌دهد
+
+| مزیت | چطور به‌دست می‌آید (واقعی و قابل بررسی) |
 |---|---|
-| `phaseherd init` | Create project-local configuration (`.phaseherd/config.json`) |
-| `phaseherd doctor [--json]` | Audit OS, Node 24+, Git, Herdr, providers, auth, free models, optional tools |
-| `phaseherd configure` | Interactive wizard, `--preset`, `--config`, `--export`, `--import`, `--import-v3` |
-| `phaseherd start [--check\|--new]` | Run preflight or launch the workflow controller |
-| `phaseherd status` | Print current stage, phase, quota, jobs, and command queue (JSON) |
-| `phaseherd pause` | Queue a soft pause request |
-| `phaseherd resume [--queue]` | Clear pause flag and resume the controller |
-| `phaseherd retry <job-id>` | Queue targeted retry for an idle, unaccepted job |
-| `phaseherd recover <action> [target]` | Queue `retry`, `rebind`, `verify-retry`, or `lead-consult` |
-| `phaseherd dashboard` | Launch the localhost-only management dashboard |
-| `phaseherd update` | Show safe upgrade plan preserving configs, DBs, worktrees, checkpoints |
-| `phaseherd uninstall` | Safely remove PhaseHerd metadata (never touches source code) |
-| `phaseherd providers` | Print provider adapter capability matrix (JSON) |
+| **کاهش اتلاف سهمیه/توکن مدل‌های گران** | `Lead Idle Guard` اجازه نمی‌دهد `Tech Lead` در حالت انتظار کار کند؛ صف‌بندی، polling، بررسی dependency و اولین retry تمیز بدون مصرف LLM انجام می‌شوند؛ `Supervisor` فقط روی رویداد خطا بیدار می‌شود؛ polling سهمیه اکانت‌های مشترک تکراری نیست. |
+| **صرفه‌جویی در زمان توسعه** | کارهای مستقل به‌صورت موازی روی Worktreeهای جدا اجرا می‌شوند؛ مسیر **Fast Fix** اصلاحات کوچک (۱ تا ۲ finding با scope مشخص) را بدون برگشت به Strategist انجام می‌دهد؛ **Index افزایشی** حافظه کد فقط فایل‌های تغییریافته را دوباره بررسی می‌کند. |
+| **کیفیت بالاتر و کد تمیزتر** | هر فاز یک گیت بازبینی مستقل روی SHA دقیق دارد، موارد تکراری توسط `codeMemory` علامت‌گذاری می‌شوند و تا رفع findings اجازه ورود به فاز بعد صادر نمی‌شود. |
+| **هزینه کمتر برای Workerها** | Workerها فقط با مدل‌های **صراحتاً رایگان OpenCode** (راستی‌آزمایی‌شده از `opencode models opencode --verbose`) اجرا می‌شوند؛ fallback پولی خودکار وجود ندارد و حالت اختیاری `mode: "headless"` امکان استفاده از `opencode run --variant` را فراهم می‌کند. |
+| **پایداری و بازیابی بعد از کرش/قطع برق** | تمام وضعیت‌ها با `SQLite WAL` و `intent` پیش از عمل ذخیره می‌شوند؛ کرش وسط `dispatch` یا `merge` باعث کار تکراری نمی‌شود و کار موجود روی retry/escalation حفظ می‌شود. |
+| **اجرای موازی پروژه‌های مستقل** | قفل‌گذاری بر اساس `accountKey` انجام می‌شود: پروژه‌هایی که اکانت مشترک ندارند می‌توانند هم‌زمان اجرا شوند، در حالی که اکانت مشترک محافظت می‌شود. |
+| **امنیت و کنترل کامل کاربر** | هیچ توکنی خوانده/ذخیره نمی‌شود؛ داشبورد فقط روی `127.0.0.1` با `X-Local-Token` روی `/state` و `/control` بالا می‌آید؛ هیچ مجوزی خودکار approve نمی‌شود؛ و در پایان کاربر خودش درباره merge تصمیم می‌گیرد. |
+
+> **یادداشت صادقانه درباره بهینه‌سازی توکن/زمان**: درصد صرفه‌جویی دقیق به اندازه پروژه، کیفیت مدل انتخابی و تعداد چرخه‌های Review بستگی دارد؛ PhaseHerd به‌جای وعده درصد ثابت، مکانیزم‌های ساختاری کاهش مصرف (صفر توکن در انتظار، Worker رایگان، Fast Fix، retry قطعی اول و قفل/پایش یکپارچه) را در سطح کنترل‌کننده تضمین می‌کند.
 
 ---
 
-## Provider Compatibility Matrix
+## وضعیت فارسی‌نویسی و RTL در Herdr
 
-Verified against installed CLI help output (no invented flags or endpoints):
+مشکل جداافتادن و چپ‌به‌راست شدن حروف فارسی در ترمینال‌های شبکه‌ای (مانند ConPTY در ویندوز) یک محدودیت شناخته‌شده است. PhaseHerd این موارد را صادقانه و خودکار مدیریت می‌کند:
 
-| Provider | Role Support | Effort Control | Model Catalog | Quota Telemetry | Herdr Integration |
-|---|---|---|---|---|---|
-| **OpenAI Codex CLI** | Primary (all non-worker) | `low`, `medium`, `high` (`-c model_reasoning_effort=...`) | Not listed via CLI (`null` = CLI default) | Yes (`app-server` `account/rateLimits/read`) | `codex` |
-| **Google Antigravity CLI** | Primary (all non-worker) | `none`, `low`, `medium`, `high`, `xhigh`, `max` (`--effort`) | Yes (`agy models`) | Yes (`agy usage --json`) | `antigravity-cli` |
-| **Anthropic Claude Code** | Primary (all non-worker) | `low`, `medium`, `high`, `xhigh`, `max` (`--effort`) | Aliases/IDs via `--model` | **No** (conservative policy required) | `claude` |
-| **OpenCode** | Workers only (free models) | Variant metadata read; TUI uses `provider-default` | Yes (`opencode models opencode --verbose`) | Free-model policy (no account %) | `opencode` |
-
-See [docs/providers.md](docs/providers.md) for full details and verified CLI capabilities.
+1. **فعال‌سازی خودکار UTF-8**: هنگام اجرای `phaseherd launch` / `phaseherd start`، Herdr (در صورت نصب بودن در **Windows Terminal**) با `chcp 65001` باز می‌شود و متغیرهای `PYTHONUTF8=1`، `PYTHONIOENCODING=utf-8` و `LANG=en_US.UTF-8` به محیط نشست‌ها تزریق می‌شوند.
+2. **بررسی واقعی قابلیت BiDi در نسخه نصب‌شده Herdr**: دستور `phaseherd doctor` با یک فایل کانفیگ موقت بررسی می‌کند آیا نسخه فعلی Herdr کلید `ui.pane_transforms = ["bidi"]` را می‌پذیرد یا نه (روی **Herdr 0.9.5** این کلید هنوز پشتیبانی نمی‌شود، بنابراین PhaseHerd کانفیگ شما را خراب نمی‌کند).
+3. **بهترین تجربه خواندن فارسی**: برای نمایش کاملاً متصل و راست‌به‌چپ فارسی، در `.phaseherd/config.json` مقدار `"reportLanguage": "fa"` بگذارید تا **`phaseherd dashboard`** و **`final-report.html`** به‌صورت کاملاً RTL و صحیح در مرورگر رندر شوند. در داخل paneهای Herdr توصیه می‌شود پرامپت‌های فنی را انگلیسی بنویسید و از فونت دارای گلیف فارسی (مثل *Vazirmatn* در Windows Terminal) استفاده کنید.
 
 ---
 
-## Presets
+## جدول سازگاری Providerها
 
-| Preset | Tech Lead | Strategist | Supervisor | Reviewer | Workers | Default Quota Policy |
-|---|---|---|---|---|---|---|
-| `recommended` | Codex (`gpt-01`, high) | Antigravity (medium) | Antigravity (low) | Codex (`gpt-02`, high) | OpenCode free | `strict` |
-| `codex-opencode` | Codex (high) | Codex (medium) | Codex (low) | Codex (high, separate session) | OpenCode free | `strict` |
-| `antigravity-opencode` | Antigravity (high) | Antigravity (medium) | Antigravity (low) | Antigravity (high, separate session) | OpenCode free | `strict` |
-| `claude-opencode` | Claude Code (high) | Claude Code (medium) | Claude Code (low) | Claude Code (high, separate session) | OpenCode free | `conservative` |
-| `custom` | Any primary | Any primary | Any primary | Any primary | OpenCode free | User choice |
-
-Multiple roles may share one authenticated account while maintaining separate Herdr agent sessions and contexts. Independent review is always mandatory.
+| Provider | نقش‌های مجاز | کنترل `effort` | لیست مدل | تله‌متری سهمیه |
+|---|---|---|---|---|
+| **OpenAI Codex CLI** | اصلی | `low`, `medium`, `high` | پیش‌فرض CLI یا دستی | درصد واقعی (`app-server`) |
+| **Google Antigravity CLI** | اصلی | `none`..`max` | بله (`agy models`) | درصد واقعی (`agy usage --json`) |
+| **Anthropic Claude Code** | اصلی | `low`..`max` | alias / ID دستی | نامشخص (سیاست `conservative`) |
+| **OpenCode** | فقط Worker | `headless`: `--variant` واقعی / `tui`: `provider-default` | بله (`--verbose` رایگان) | سیاست مدل رایگان (بدون درصد اکانت) |
 
 ---
 
-## Status: Implemented vs Experimental vs Unsupported
+## Presetهای آماده
 
-### Implemented & Mock-Tested
-- Provider adapter architecture (`codex`, `antigravity`, `claude`, `opencode`)
-- All 5 presets + non-interactive config, export/import (no credentials), V3 `team.json` migration
-- `phaseherd doctor` with categorized statuses and actionable remediation
-- Deduplicated account quota polling (5% stop / >8% dispatch, `strict` and `conservative` modes)
-- Lead Idle Guard + bounded `lead-consult` window
-- Deterministic workflow engine, dynamic workers, DAG scheduling, scope & provenance validation
-- Review slicing, duplicate-candidate dispositioning, exact-SHA checkpoint tags, SQLite WAL backups
-- Event-driven Supervisor with capped retries and escalation chain
-- Localhost-only dashboard (EN default, optional FA RTL) with `Host`, `Origin`, and `X-Local-Token` checks on `/state` and `/control`
-- Release packager, SHA-256 verified Windows PowerShell installer, POSIX installer script, CI/release workflows
+- `recommended`: چینش چند-Provider پیشنهادی (Codex دو پروفایل برای Lead و Reviewer، Antigravity برای Strategist و Supervisor، OpenCode رایگان برای Workers)
+- `codex-opencode`: فقط یک اکانت Codex (نشست‌های جداگانه برای هر نقش) + OpenCode
+- `antigravity-opencode`: فقط یک اکانت Antigravity + OpenCode
+- `claude-opencode`: فقط یک اکانت Claude Code (`conservative`) + OpenCode
+- `custom`: انتخاب دلخواه Provider، پروفایل، مدل و effort برای هر نقش
 
-### Experimental / Optional
-- POSIX installer (`install/install.sh`) — syntax-checked in CI; Windows PowerShell is the primary supported installer
-- Optional Universal Ctags JSON indexing (`codeMemory.ctags`)
-- Optional external Serena MCP detection (not auto-installed or configured)
-- OpenCode context-window status-line parser (best-effort visible terminal read; NOT account quota)
-
-### Unsupported / Non-Goals
-- Automatic push, deploy, publish, or merge into your main branch
-- Automatic approval of agent permission prompts
-- Automatic paid model fallback or account rotation to bypass limits
-- Hard OS-level sandboxing of agent shells
-- Live CI tests against paid provider accounts
+نمونه فایل‌ها در پوشه [examples/](examples/) قرار دارند.
 
 ---
 
-## Documentation
+## دستورات اصلی CLI
 
-- [Architecture & Workflow](docs/architecture.md)
-- [Provider Adapters & Compatibility](docs/providers.md)
-- [Configuration & Presets](docs/configuration.md)
-- [Recovery & Troubleshooting](docs/recovery.md)
-- [Security Model](docs/security.md)
-- [Contributing](CONTRIBUTING.md)
-- [Changelog](CHANGELOG.md)
+| دستور | توضیح |
+|---|---|
+| `phaseherd launch` | آماده‌سازی (در صورت نیاز) + اجرای خودکار Herdr با UTF-8 + شروع PhaseHerd |
+| `phaseherd doctor [--json]` | بررسی کامل OS، Node 24+، Git، Herdr، BiDi، Providerها، auth و مدل‌های رایگان |
+| `phaseherd init` | ساخت پیکربندی پروژه در `.phaseherd/config.json` |
+| `phaseherd configure` | تنظیم تعاملی، `--preset`، `--config`، `--export`، `--import` و `--import-v3` |
+| `phaseherd start [--check\|--new]` | پیش‌بررسی بدون ساخت workspace یا شروع کنترل‌کننده |
+| `phaseherd status` | نمایش وضعیت مرحله، فاز، سهمیه، jobها و صف دستورات |
+| `phaseherd pause` / `resume` | توقف نرم / ادامه کار |
+| `phaseherd retry <job-id>` | تلاش مجدد هدفمند روی تسک idle بدون پاک کردن کار قبلی |
+| `phaseherd recover escalate-task <job-id>` | ارتقای دستی یک تسک به Primary Provider با حفظ worktree |
+| `phaseherd recover rebind\|verify-retry\|lead-consult` | بازیابی نشست، تکرار تست یا پنجره مشورت با Tech Lead |
+| `phaseherd dashboard` | اجرای داشبورد محلی (`127.0.0.1`) |
+| `phaseherd update` / `uninstall` | نمایش برنامه ارتقای امن / حذف امن متادیتا (کد کاربر هرگز حذف نمی‌شود) |
+
+---
+
+## محدودیت‌های واقعی
+
+- `ui.pane_transforms = ["bidi"]` در `Herdr 0.9.5` پشتیبانی نمی‌شود؛ شکل‌دهی کامل فارسی در paneها وابسته به نسخه آینده Herdr یا ترمینال میزبان است.
+- حالت TUI در OpenCode پرچم `--variant` را معرفی نمی‌کند (برای variantهای مدل رایگان از `mode: "headless"` استفاده کنید).
+- Claude Code درصد سهمیه ارائه نمی‌دهد (`conservative` لازم است).
+- بررسی scope و trailer بعد از commit جایگزین sandbox سطح سیستم‌عامل نیست.
+- `install/install.sh` روی Linux/macOS در CI تعریف شده ولی primary platform فعلاً Windows PowerShell است.
+- Trailerهای commit بیانگر مدل/effort *پیکربندی‌شده* هستند، نه گواهی رمزنگاری‌شده سمت ارائه‌دهنده.
+
+---
+
+## مستندات تکمیلی
+
+- [معماری و چرخه اجرا](docs/architecture.md)
+- [آداپتورها و Providerها](docs/providers.md)
+- [پیکربندی و Presetها](docs/configuration.md)
+- [بازیابی و عیب‌یابی](docs/recovery.md)
+- [مدل امنیتی](docs/security.md)
+- [مشارکت در پروژه](CONTRIBUTING.md)
+- [تاریخچه تغییرات](CHANGELOG.md)
+
+</div>
