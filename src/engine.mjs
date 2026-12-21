@@ -1,0 +1,1228 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { atomicWrite, clean, git, head, must, readJson, sleep } from './core.mjs';
+import { herdrCall, listAgents, liveFor, ready, readVisible, sendPrompt, sendSoftInterrupt } from './herdr.mjs';
+import { evaluateQuotaGate, probeQuotas } from './quota.mjs';
+import { phasePlan, reviewSlices, roadmap, scoped, shaOK, str } from './plan.mjs';
+import { createWorker, ensureTree, projection, provision, reprofileWorker } from './provision.mjs';
+import { newDuplicates, refreshMemory } from './memory.mjs';
+import { parseContext } from './context.mjs';
+
+const ancestry = (cwd, a, b) => {
+  try {
+    git(cwd, 'merge-base', '--is-ancestor', a, b);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const changed = (cwd, a, b) =>
+  git(cwd, 'diff', '--no-renames', '--name-only', '-z', a, b).split('\0').filter(Boolean);
+
+const validTests = (r) =>
+  Array.isArray(r.tests) && r.tests.every((t) => str(t.command) && Number.isInteger(t.exitCode));
+
+const allSuccess = (r) =>
+  validTests(r) && r.tests.length > 0 && r.tests.every((x) => x.exitCode === 0);
+
+export function makeTrailers(j, a) {
+  return {
+    Agent: a.name,
+    Provider: a.providerName || a.provider || 'unknown',
+    Model: a.model || 'provider-configured-default',
+    'Reasoning-Effort': a.effort || 'provider-default',
+    Phase: j.phase || 'run',
+    Task: j.id,
+    Attempt: String(j.attempt),
+  };
+}
+
+export function verifyWorker(s, j, a, r) {
+  must(r.status === 'DONE' && str(r.summary) && validTests(r), 'Worker report lacks evidence');
+  must(
+    shaOK(r.commit) &&
+      head(a.cwd) === r.commit &&
+      clean(a.cwd) &&
+      git(a.cwd, 'branch', '--show-current') === a.branch &&
+      ancestry(a.cwd, j.inputSha, r.commit),
+    'Worker HEAD/branch/ancestry/clean mismatch'
+  );
+  const files = changed(a.cwd, j.inputSha, r.commit);
+  must(files.length > 0, 'No source change; task must be revised, not falsely completed');
+  must(
+    files.every(
+      (f) =>
+        scoped(f, j.scope) &&
+        !/^(\.phaseherd|herdr-team(-v3)?)\//i.test(f) &&
+        !scoped(f, s.protectedPaths || [])
+    ),
+    'Worker changed files beyond scope or protected paths'
+  );
+  const commits = git(a.cwd, 'rev-list', `${j.inputSha}..${r.commit}`).split('\n').filter(Boolean);
+  must(commits.length > 0, 'No worker commit found');
+  for (const c of commits) {
+    must(git(a.cwd, 'show', '-s', '--format=%an', c) === a.name, `Unexpected Git author on ${c.slice(0, 12)}`);
+    const msg = git(a.cwd, 'show', '-s', '--format=%B', c);
+    const lines = msg.split(/\r?\n/).map((l) => l.trim());
+    for (const [k, v] of Object.entries(j.trailers || {})) {
+      const ok = k === 'Attempt'
+        ? lines.some((l) => /^Attempt:\s*[1-9][0-9]*$/.test(l) && Number(l.replace(/^Attempt:\s*/, '')) <= j.attempt)
+        : lines.some((l) => l === `${k}: ${v}`);
+      must(ok, `Missing or mismatched Git trailer '${k}' on ${c.slice(0, 12)}`);
+    }
+  }
+  must(!r.tests.some((t) => t.exitCode !== 0), 'Worker recorded failing checks; report BLOCKED or fix');
+  return files;
+}
+
+export async function engine(store, s, cfg, opts = {}) {
+  const dir = s.stateDir;
+  const reportDir = path.join(dir, 'reports');
+  const jobsDir = path.join(dir, 'jobs');
+  const memoryDir = path.join(dir, 'memory');
+  for (const p of [reportDir, jobsDir, memoryDir]) fs.mkdirSync(p, { recursive: true });
+
+  const quotaPolicy = cfg.quota?.policy || 'strict';
+  const stopPct = cfg.quota?.stopRemainingPercent ?? 5;
+  const dispatchPct = cfg.quota?.dispatchRemainingPercent ?? 8;
+  const pollSec = cfg.quota?.pollSeconds ?? 30;
+  const reportLang = cfg.reportLanguage || 'en';
+
+  const save = (ev, d = {}) => store.save(s, ev, d);
+  const move = (stage) => {
+    s.stage = stage;
+    s.paused = null;
+    save('stage', { stage, phase: s.phaseIndex ?? null, revision: s.revision ?? null });
+  };
+  const role = (r) => s.agents.find((a) => a.role === r);
+  const agent = (n) => s.agents.find((a) => a.name === n);
+  const phase = () => s.roadmap?.[s.phaseIndex];
+  const prefix = () => (phase() ? `p-${phase().id}-r${s.revision}` : 'run');
+  const lookup = (a, ls) => liveFor(a, ls);
+  const candidate = () => {
+    must(git(s.candidatePath, 'branch', '--show-current') === s.candidateBranch, 'Unexpected candidate branch');
+    must(clean(s.candidatePath), 'Candidate worktree is dirty; preserve and inspect merge state');
+    return head(s.candidatePath);
+  };
+  const checkHead = () => must(candidate() === s.candidate, 'Candidate changed outside controller');
+  const requestFile = path.join(dir, 'request.json');
+  const currentMemory = path.join(memoryDir, 'current.json');
+
+  let lastProbe = 0;
+  let cachedQuota = null;
+  let stop = false;
+  let lastBeat = 0;
+  const onSig = () => { stop = true; };
+  process.once('SIGINT', onSig);
+  process.once('SIGTERM', onSig);
+
+  const note = (m) => {
+    if (s.paused !== m) {
+      s.paused = m;
+      save('attention', { reason: m });
+      console.log(`ATTENTION: ${m}`);
+    }
+  };
+
+  function updateMemory() {
+    const idx = refreshMemory(s.candidatePath, cfg.codeMemory || {}, currentMemory);
+    s.memory = {
+      sha: idx.sha,
+      mode: idx.mode,
+      semanticGuarantee: false,
+      symbols: idx.symbols.length,
+      files: idx.files,
+      skipped: idx.skipped.length,
+    };
+    save('memory-indexed', s.memory);
+    return idx;
+  }
+
+  async function quotas(force = false) {
+    if (!force && cachedQuota && Date.now() - lastProbe < pollSec * 1000) return cachedQuota;
+    cachedQuota = await probeQuotas(cfg, opts.profiles);
+    lastProbe = Date.now();
+    s.quota = {
+      checkedAt: new Date().toISOString(),
+      policy: quotaPolicy,
+      stopRemainingPercent: stopPct,
+      dispatchRemainingPercent: dispatchPct,
+      accounts: cachedQuota,
+    };
+    save('quota', {
+      policy: quotaPolicy,
+      accounts: cachedQuota.map((x) => ({
+        accountKey: x.accountKey,
+        provider: x.provider,
+        telemetryType: x.telemetryType,
+        remaining: x.remaining,
+      })),
+    });
+    const line = cachedQuota
+      .map((x) => `${x.name}: ${x.remaining === null ? x.telemetryType.toUpperCase() : `${x.remaining.toFixed(2)}%`}`)
+      .join(' | ');
+    console.log(line);
+    return cachedQuota;
+  }
+
+  function interrupts(ls, why) {
+    s.interrupts ??= {};
+    for (const a of s.agents) {
+      const l = lookup(a, ls);
+      if (l?.agent_status === 'working' && !s.interrupts[a.terminalId]) {
+        s.interrupts[a.terminalId] = { at: Date.now(), why };
+        save('interrupt-intent', { agent: a.name, why });
+        try {
+          sendSoftInterrupt(a.name);
+          save('interrupt-requested', { agent: a.name });
+        } catch {
+          note(`Soft interrupt not confirmed for ${a.label}; stop manually.`);
+        }
+      }
+    }
+  }
+
+  async function gate(ls) {
+    const rows = await quotas();
+    if (s.manualPause) {
+      interrupts(ls, 'user pause');
+      note('Manually paused; resume via CLI or dashboard.');
+      return false;
+    }
+    const stopCheck = evaluateQuotaGate(rows, stopPct, quotaPolicy);
+    if (!stopCheck.allowed) {
+      interrupts(ls, 'quota low or unavailable');
+      note(`Quota low or unknown (${stopCheck.reason}); no dispatch, soft stop requested.`);
+      return false;
+    }
+    const dispatchCheck = evaluateQuotaGate(rows, dispatchPct, quotaPolicy);
+    if (!dispatchCheck.allowed) {
+      note(`Quota reserve buffer active (${dispatchCheck.reason}): no new dispatch.`);
+      return false;
+    }
+    if (Object.keys(s.interrupts || {}).length) {
+      s.interrupts = {};
+      save('reserve-restored');
+    }
+    return true;
+  }
+
+  function createJob(id, kind, a, inputSha, body, extra = {}) {
+    if (s.jobs[id]) return s.jobs[id];
+    must(a, 'Target agent not allocated');
+    const j = {
+      id,
+      kind,
+      agent: a.name,
+      inputSha,
+      body,
+      status: 'pending',
+      attempt: 0,
+      createdAt: Date.now(),
+      ...extra,
+    };
+    s.jobs[id] = j;
+    save('job-created', { id, kind, agent: a.name });
+    return j;
+  }
+
+  const reportFile = (j) => path.join(reportDir, `${j.id}-a${j.attempt}.json`);
+
+  function readReport(j) {
+    if (!j.attempt) return null;
+    try {
+      const r = readJson(reportFile(j));
+      return r.jobId === j.id &&
+        r.attempt === j.attempt &&
+        r.inputSha === j.inputSha &&
+        ['DONE', 'BLOCKED', 'APPROVED', 'CHANGES_REQUIRED'].includes(r.status)
+        ? r
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function issue(j, m, why = 'attention') {
+    if (j.issue !== m) {
+      j.issue = m;
+      j.issueAt = Date.now();
+      j.issueKind = why;
+      save('job-issue', { id: j.id, reason: m });
+      note(`${j.id}: ${m}`);
+    }
+  }
+
+  function clearIssue(j) {
+    if (j.issue) {
+      delete j.issue;
+      delete j.issueAt;
+      delete j.issueKind;
+      save('job-progress', { id: j.id });
+    }
+  }
+
+  function accept(j, r) {
+    j.status = 'accepted';
+    j.report = r;
+    delete j.issue;
+    save('job-accepted', { id: j.id, status: r.status });
+  }
+
+  function schemaFor(j) {
+    const common = { jobId: j.id, attempt: j.attempt, inputSha: j.inputSha, status: 'DONE', summary: 'actual summary' };
+    if (j.kind === 'roadmap') {
+      return { ...common, phases: [{ id: 'p01', title: '...', objective: '...', acceptance: ['...'] }] };
+    }
+    if (j.kind === 'plan') {
+      return { ...common, workerCount: 1, tasks: [{ id: 'task01', objective: '...', scope: ['src/module'], dependsOn: [], profile: cfg.workerProfiles[0].id }] };
+    }
+    if (j.kind === 'worker' || j.kind === 'merge-repair') {
+      return { ...common, commit: 'full SHA', tests: [{ command: '...', exitCode: 0 }], unrunChecks: [] };
+    }
+    if (j.kind === 'review' || j.kind === 'review-slice') {
+      return {
+        ...common,
+        status: 'APPROVED or CHANGES_REQUIRED',
+        findings: [],
+        tests: [{ command: '...', exitCode: 0 }],
+        duplicateDispositions: [{ key: 'exact duplicate key', reason: 'evidence for intentional reuse or exception' }],
+        unrunChecks: [],
+      };
+    }
+    if (j.kind === 'supervise' || j.kind === 'advice') {
+      return { ...common, decision: 'RETRY or WAIT or ESCALATE or MANUAL', reason: '...', advice: '...' };
+    }
+    return common;
+  }
+
+  async function dispatch(j, ls) {
+    if (j.status !== 'pending') return false;
+    const a = agent(j.agent);
+    if (!ready(lookup(a, ls))) {
+      issue(j, 'Agent not verified and ready', 'session');
+      return false;
+    }
+    if (!(await gate(ls))) return false;
+    j.attempt++;
+    j.sentAt = Date.now();
+    j.status = 'intent';
+    j.provider = a.provider;
+    j.model = a.model;
+    j.effort = a.effort;
+    if (j.kind === 'worker' || j.kind === 'merge-repair') {
+      j.trailers = makeTrailers(j, a);
+    }
+    delete j.issue;
+    delete j.issueAt;
+    delete j.issueKind;
+    const specPath = path.join(jobsDir, `${j.id}-a${j.attempt}.json`);
+    const spec = {
+      ...j,
+      role: a.role,
+      provider: a.provider,
+      providerName: a.providerName,
+      model: a.model,
+      effort: a.effort,
+      worktree: a.cwd,
+      branch: a.branch,
+      reportPath: reportFile(j),
+      reportSchema: schemaFor(j),
+      manifest: path.join(dir, 'manifest.json'),
+      state: path.join(dir, 'controller.json'),
+      request: requestFile,
+      codeMemory: currentMemory,
+      architectureMemory: path.join(dir, 'architecture-memory.json'),
+      taskMemory: path.join(dir, 'task-memory.json'),
+      memoryTool: path.join(s.kit, 'src', 'memory.mjs'),
+    };
+    atomicWrite(specPath, spec);
+    save('dispatch-intent', { id: j.id, attempt: j.attempt });
+    const prompt = `Controller job ${j.id} attempt ${j.attempt}. Read ${JSON.stringify(specPath)} and ${JSON.stringify(path.join(s.kit, 'roles', `${a.role}.md`))}. Follow the job spec exactly. Only the controller dispatches. Write the specified report atomically, then stop. Do not wait actively or launch another agent. Preserve partial work on resume.`;
+    try {
+      sendPrompt(a.name, prompt);
+      j.status = 'sent';
+      save('dispatch-sent', { id: j.id, attempt: j.attempt });
+      return true;
+    } catch {
+      issue(j, 'Delivery uncertain; do not resend while agent may be working', 'uncertain');
+      return false;
+    }
+  }
+
+  async function progress(j, ls, validate, allowBlock = false) {
+    if (j.status === 'accepted') return j.report;
+    if (j.status === 'pending') {
+      await dispatch(j, ls);
+      return null;
+    }
+    const a = agent(j.agent);
+    const l = lookup(a, ls);
+    if (!l) {
+      issue(j, 'Session missing or terminal identity changed; rebind required', 'session');
+      return null;
+    }
+    const r = readReport(j);
+    if (r && ready(l)) {
+      if (r.status === 'BLOCKED' && !allowBlock) {
+        issue(j, r.summary || 'Agent reported BLOCKED', 'report');
+        return null;
+      }
+      try {
+        validate(r);
+        accept(j, r);
+        return r;
+      } catch (e) {
+        issue(j, `Invalid report/evidence: ${e.message}`, 'invalid');
+        return null;
+      }
+    }
+    if (j.kind === 'intro') return null;
+    if (l.agent_status === 'working') {
+      if (Date.now() - j.sentAt > cfg.jobTimeoutMinutes * 60000) {
+        issue(j, 'Job exceeded timeout; inspect active tool before retry', 'timeout');
+      } else if (j.issueKind === 'idle' || j.issueKind === 'blocked') {
+        clearIssue(j);
+      }
+      return null;
+    }
+    if (l.agent_status === 'blocked') {
+      j.blockedSince ??= Date.now();
+      if (Date.now() - j.blockedSince > cfg.blockedGraceSeconds * 1000) {
+        issue(j, 'Agent reports blocked; supervisor may inspect (no automatic approvals)', 'blocked');
+      }
+      return null;
+    }
+    j.blockedSince = null;
+    if (ready(l) && Date.now() - j.sentAt > cfg.idleGraceSeconds * 1000) {
+      issue(j, 'Idle without a valid completion report', 'idle');
+    }
+    return null;
+  }
+
+  const auxiliary = (j) => ['supervise', 'advice'].includes(j.kind);
+
+  function retry(j, ls, reason, advice = '') {
+    must(j && ['intent', 'sent'].includes(j.status) && !auxiliary(j), 'Only an unaccepted primary job may be retried');
+    const a = agent(j.agent);
+    must(ready(lookup(a, ls)), 'Target must be verified idle/done; do not interrupt or duplicate an active job');
+    const r = readReport(j);
+    must(!r || r.status === 'BLOCKED' || j.issueKind === 'invalid', 'A valid completion report is present; controller must validate it instead of retrying');
+    must(j.attempt < 1 + cfg.maxRetries, 'Retry limit reached; manual inspection required');
+    if (j.kind === 'worker') {
+      must(git(a.cwd, 'branch', '--show-current') === a.branch && ancestry(a.cwd, j.inputSha, head(a.cwd)), 'Worker branch changed unexpectedly');
+    }
+    if (['review', 'review-slice'].includes(j.kind)) {
+      must(candidate() === j.inputSha, 'Review target changed');
+    }
+    j.status = 'pending';
+    j.body += `\nRecovery: ${reason}. Inspect existing work, preserve edits, do not redo completed operations. ${advice}`;
+    delete j.issue;
+    delete j.issueAt;
+    delete j.issueKind;
+    delete j.blockedSince;
+    save('targeted-retry', { id: j.id, attempt: j.attempt + 1, reason });
+    console.log(`RETRY queued: ${j.id}`);
+  }
+
+  async function supervise(ls) {
+    const troubled = Object.values(s.jobs).filter(
+      (j) => !auxiliary(j) && j.issue && ['sent', 'intent'].includes(j.status) && !['intro', 'final', 'session'].includes(j.kind) && j.issueKind !== 'session'
+    );
+    for (const j of troubled) {
+      if (j.attempt >= 1 + cfg.maxRetries) {
+        note(`Retry limit reached for ${j.id}`);
+        continue;
+      }
+      if (j.supervisedAttempt === j.attempt || Date.now() < (j.superviseAfter || 0)) continue;
+      const n = (j.supervisorCountAttempt === j.attempt ? j.supervisorCount : 0) || 0;
+      const aid = `${j.id}-supervise-a${j.attempt}-c${n + 1}`;
+      const sup = role('supervisor');
+      if (!sup) continue;
+      const busy = Object.values(s.jobs).some((k) => k.agent === sup.name && k.id !== aid && ['intent', 'sent'].includes(k.status));
+      if (busy) continue;
+      const sj = createJob(
+        aid,
+        'supervise',
+        sup,
+        j.inputSha,
+        `Inspect job ${j.id}, current issue: ${j.issue}. Read its existing reports and recent Herdr output if needed. Do not edit or prompt agents. Return RETRY only if safe, WAIT if actually active/quota/network, ESCALATE for technical blockers, MANUAL for permission/uncertain side effects.`,
+        { target: j.id }
+      );
+      const r = await progress(
+        sj,
+        ls,
+        (rep) => must(rep.status === 'DONE' && ['RETRY', 'WAIT', 'ESCALATE', 'MANUAL'].includes(rep.decision) && str(rep.reason) && typeof rep.advice === 'string', 'Invalid supervisor decision'),
+        true
+      );
+      if (!r) {
+        if (sj.issue) note(`Supervisor needs attention: ${sj.id}`);
+        return;
+      }
+      if (r.decision === 'ESCALATE') {
+        const mgr = j.agent === role('strategist').name ? role('lead') : role('strategist');
+        const eid = `${j.id}-advice-a${j.attempt}`;
+        const busyMgr = Object.values(s.jobs).some((k) => k.agent === mgr.name && k.id !== eid && ['sent', 'intent'].includes(k.status));
+        if (busyMgr) return;
+        const ej = createJob(
+          eid,
+          'advice',
+          mgr,
+          j.inputSha,
+          `Read supervisor report and blocker for ${j.id}. Diagnose a safe solution without changing scope, source, or permissions. Give actionable guidance; MANUAL if unsafe. No direct dispatch.`,
+          { target: j.id, supervisorReport: r }
+        );
+        const er = await progress(
+          ej,
+          ls,
+          (rep) => must(rep.status === 'DONE' && ['RETRY', 'WAIT', 'ESCALATE', 'MANUAL'].includes(rep.decision) && str(rep.reason) && typeof rep.advice === 'string', 'Invalid escalation advice'),
+          true
+        );
+        if (!er) return;
+        if (er.decision === 'ESCALATE' && mgr.role !== 'lead') {
+          const lj = createJob(
+            `${j.id}-lead-advice-a${j.attempt}`,
+            'advice',
+            role('lead'),
+            j.inputSha,
+            `Provide read-only technical guidance for ${j.id} after supervisor and strategist escalation. No source edits, no dispatch; advise safe retry or MANUAL.`,
+            { target: j.id, strategyAdvice: er }
+          );
+          const lr = await progress(
+            lj,
+            ls,
+            (rep) => must(rep.status === 'DONE' && ['RETRY', 'WAIT', 'ESCALATE', 'MANUAL'].includes(rep.decision) && str(rep.reason) && typeof rep.advice === 'string', 'Invalid lead advice'),
+            true
+          );
+          if (!lr) return;
+          j.supervisedAttempt = j.attempt;
+          save('lead-escalation', { id: j.id, decision: lr.decision });
+          if (lr.decision === 'RETRY') {
+            try { retry(j, listAgents(), 'lead guidance', lr.advice); } catch (e) { note(`${j.id}: ${e.message}`); }
+          } else note(`Lead advice: ${lr.reason}`);
+          return;
+        }
+        j.supervisedAttempt = j.attempt;
+        save('supervisor-escalated', { id: j.id, decision: er.decision });
+        if (er.decision === 'RETRY') {
+          try { retry(j, listAgents(), 'strategist advice', er.advice); } catch (e) { note(`${j.id}: ${e.message}`); }
+        } else note(`Higher-tier advice: ${er.reason}`);
+        return;
+      }
+      j.supervisorCountAttempt = j.attempt;
+      j.supervisorCount = n + 1;
+      if (r.decision === 'WAIT' && n < 1) {
+        j.superviseAfter = Date.now() + 90000;
+      } else {
+        j.supervisedAttempt = j.attempt;
+      }
+      save('supervisor-decision', { id: j.id, decision: r.decision, reason: r.reason });
+      if (r.decision === 'RETRY') {
+        try { retry(j, listAgents(), 'supervisor recovery', r.advice); } catch (e) { note(`${j.id}: ${e.message}`); }
+      } else {
+        note(`${j.id}: ${r.reason}`);
+      }
+      return;
+    }
+  }
+
+  async function commands(ls) {
+    s.handledCommands ??= [];
+    for (const c of store.pending()) {
+      if (s.handledCommands.includes(c.id)) {
+        store.complete(c.id, 'Already handled');
+        continue;
+      }
+      let result = 'OK';
+      try {
+        if (c.action === 'pause') {
+          s.manualPause = true;
+          save('user-pause');
+          interrupts(ls, 'user pause');
+        } else if (c.action === 'resume') {
+          s.manualPause = false;
+          save('user-resume');
+        } else if (c.action === 'lead-consult') {
+          must(await gate(ls), 'Quota/paused gate not met');
+          s.leadConsultUntil = Date.now() + cfg.leadConsultMinutes * 60000;
+          save('lead-consult-window', { until: s.leadConsultUntil });
+        } else if (c.action === 'retry') {
+          retry(s.jobs[c.target], ls, 'operator requested');
+        } else if (c.action === 'verify-retry') {
+          const v = s.verifications?.[c.target];
+          must(v && ['failed', 'intent'].includes(v.status), 'No failed/uncertain verification');
+          must(candidate() === v.sha, 'Verification target changed');
+          must(!s.agents.some((a) => lookup(a, ls)?.agent_status === 'working'), 'Stop active agents before retrying verification');
+          s.verificationHistory ??= [];
+          s.verificationHistory.push({ key: c.target, previous: v });
+          delete s.verifications[c.target];
+          save('verification-retry', { key: c.target });
+        } else if (c.action === 'rebind') {
+          const a = agent(c.target);
+          must(a, 'Unknown agent');
+          must(await gate(ls), 'Quota/paused gate not met');
+          await provision(s, a, save, { rebind: true });
+        }
+      } catch (e) {
+        result = `Rejected: ${e.message}`;
+        note(result);
+      }
+      s.handledCommands.push(c.id);
+      save('control-handled', { id: c.id, action: c.action, result });
+      store.complete(c.id, result);
+    }
+  }
+
+  function inspectContext(ls) {
+    for (const a of s.agents.filter((x) => x.role === 'worker')) {
+      if (!lookup(a, ls) || Date.now() - (a.contextCheckedAt || 0) < (cfg.contextCheckSeconds || 60) * 1000) continue;
+      a.contextCheckedAt = Date.now();
+      const c = parseContext(readVisible(a.name, 12));
+      a.contextPercent = c?.percent ?? null;
+      a.contextTokens = c?.tokensLabel ?? null;
+      save('context-snapshot', { agent: a.name, percent: a.contextPercent, type: 'context_window' });
+    }
+  }
+
+  function guardLead(ls) {
+    const a = role('lead');
+    const l = lookup(a, ls);
+    const officiallyAssigned = Object.values(s.jobs).some(
+      (j) => j.agent === a?.name && ['intent', 'sent'].includes(j.status) && ['advice', 'final'].includes(j.kind)
+    );
+    let requestReady = false;
+    try {
+      const r = readJson(requestFile);
+      requestReady = str(r.objective) && Array.isArray(r.acceptance) && r.acceptance.length > 0;
+    } catch {}
+    const intake = (s.stage === 'INTRO' && !requestReady) || s.stage === 'PROVISION';
+    const exempt = intake || officiallyAssigned || Date.now() < (s.leadConsultUntil || 0);
+    if (exempt || l?.agent_status !== 'working') {
+      if (s.leadUnexpectedSince) {
+        delete s.leadUnexpectedSince;
+        delete s.leadIdleStopRequested;
+        save('lead-idle-guard-cleared');
+      }
+      return;
+    }
+    if (!s.leadUnexpectedSince) {
+      s.leadUnexpectedSince = Date.now();
+      save('lead-unexpected-active');
+      return;
+    }
+    if (Date.now() - s.leadUnexpectedSince > cfg.leadIdleGraceSeconds * 1000 && !s.leadIdleStopRequested) {
+      s.leadIdleStopRequested = true;
+      save('lead-idle-guard-interrupt', { agent: a.name });
+      try { sendSoftInterrupt(a.name); } catch {}
+      note('Lead outside authorized job: soft stop requested. Use lead-consult for intentional consultation.');
+    }
+  }
+
+  const activeFor = (name) =>
+    Object.values(s.jobs).some(
+      (j) => j.agent === name && ['pending', 'intent', 'sent'].includes(j.status) && !['intro', 'final'].includes(j.kind)
+    );
+
+  async function workerFor(task, ls) {
+    const compatible = s.agents.filter(
+      (a) => a.role === 'worker' && a.assignedProfile === task.profile && !activeFor(a.name)
+    );
+    for (const a of compatible) {
+      if (a.provision !== 'started') {
+        ensureTree(s, a, save);
+        await provision(s, a, save);
+        return a;
+      }
+      if (ready(lookup(a, ls))) {
+        if (a.contextPercent != null && a.contextPercent >= (cfg.contextRotatePercent || 85)) {
+          await provision(s, a, save, { rebind: true, rotate: true });
+          a.contextPercent = null;
+          a.contextCheckedAt = 0;
+          save('context-rotation', { agent: a.name });
+        }
+        return a;
+      }
+    }
+    if (s.agents.filter((a) => a.role === 'worker').length < cfg.maxWorkers && (await gate(ls))) {
+      return await createWorker(s, cfg, task.profile, save);
+    }
+    const replace = s.agents.find(
+      (a) => a.role === 'worker' && a.assignedProfile !== task.profile && !activeFor(a.name) && ready(lookup(a, ls)) && clean(a.cwd)
+    );
+    if (replace && (await gate(ls))) {
+      return await reprofileWorker(s, replace, cfg, task.profile, save);
+    }
+    note('No compatible verified idle worker; wait or rebind an existing worker.');
+    return null;
+  }
+
+  function repairProvenance(j, sha) {
+    const a = agent(j.agent);
+    const msg = git(s.candidatePath, 'show', '-s', '--format=%B', sha);
+    must(git(s.candidatePath, 'show', '-s', '--format=%an', sha) === a.name, 'Merge repair author mismatch');
+    const lines = msg.split(/\r?\n/).map((l) => l.trim());
+    for (const [k, v] of Object.entries(j.trailers || {})) {
+      must(lines.some((l) => l === `${k}: ${v}`), `Merge repair trailer missing: ${k}`);
+    }
+  }
+
+  function mergeEligibility(j) {
+    must(j.status === 'accepted' && j.kind === 'worker', 'No accepted worker evidence');
+    must(head(agent(j.agent).cwd) === j.report.commit && clean(agent(j.agent).cwd), 'Accepted worker changed unexpectedly');
+  }
+
+  async function mergeTask(j, ls) {
+    mergeEligibility(j);
+    const target = j.report.commit;
+    if (!s.mergeIntent) {
+      checkHead();
+      s.mergeIntent = { job: j.id, from: s.candidate, commit: target };
+      save('merge-intent', s.mergeIntent);
+    }
+    const m = s.mergeIntent;
+    must(m.job === j.id, 'Another merge is already pending');
+    const now = head(s.candidatePath);
+    if (clean(s.candidatePath) && ancestry(s.candidatePath, m.from, now) && ancestry(s.candidatePath, target, now) && now !== m.from) {
+      const repairJob = s.jobs[`${j.id}-merge-repair`];
+      if (repairJob && repairJob.status !== 'accepted') {
+        const rr = await progress(repairJob, ls, (rep) => {
+          must(rep.status === 'DONE' && rep.commit === now && validTests(rep), 'Invalid merge repair evidence');
+          repairProvenance(repairJob, now);
+        });
+        if (!rr) return false;
+      }
+      must(changed(s.candidatePath, m.from, now).every((f) => scoped(f, j.scope)), 'Integrated diff exceeds task scope');
+      s.candidate = now;
+      j.integrated = true;
+      j.integrationSha = now;
+      s.mergeIntent = null;
+      save('task-integrated', { id: j.id, commit: target, sha: now });
+      updateMemory();
+      return true;
+    }
+    if (now === m.from && clean(s.candidatePath)) {
+      try {
+        git(
+          s.candidatePath,
+          '-c', 'user.name=PhaseHerd Controller',
+          '-c', 'user.email=controller@local.invalid',
+          'merge', '--no-ff',
+          '-m', `Integrate ${j.id}`,
+          '-m', `Agent: Controller\nProvider: deterministic-git\nModel: none\nReasoning-Effort: none\nPhase: ${j.phase}\nTask: ${j.id}\nWorker-Commit: ${target}`,
+          target
+        );
+        return await mergeTask(j, ls);
+      } catch {
+        note(`Integration merge did not finish for ${j.id}; preserving candidate state for inspection.`);
+      }
+    }
+    let mergeHead;
+    try { mergeHead = git(s.candidatePath, 'rev-parse', '--verify', 'MERGE_HEAD'); } catch {}
+    if (!mergeHead) {
+      note('Unexpected candidate state after merge intent; operator inspection required.');
+      return false;
+    }
+    must(mergeHead === target && head(s.candidatePath) === m.from, 'Unexpected merge parents');
+    const repair = createJob(
+      `${j.id}-merge-repair`,
+      'merge-repair',
+      role('strategist'),
+      m.from,
+      `Resolve ONLY the existing merge conflict in the candidate worktree. Preserve both parent SHAs ${m.from} and ${target}. No reset, no squash. Scope: ${JSON.stringify(j.scope)}. Commit an ordinary merge with exact job.trailers and report exact SHA.`,
+      { scope: j.scope, workerCommit: target, phase: j.phase }
+    );
+    const rr = await progress(repair, ls, (rep) => {
+      must(
+        rep.status === 'DONE' &&
+          shaOK(rep.commit) &&
+          rep.commit === head(s.candidatePath) &&
+          clean(s.candidatePath) &&
+          ancestry(s.candidatePath, m.from, rep.commit) &&
+          ancestry(s.candidatePath, target, rep.commit) &&
+          changed(s.candidatePath, m.from, rep.commit).every((f) => scoped(f, j.scope)) &&
+          validTests(rep),
+        'Invalid merge repair evidence'
+      );
+      repairProvenance(repair, rep.commit);
+    });
+    if (rr) return await mergeTask(j, ls);
+    return false;
+  }
+
+  function verificationResult(c, outputPath) {
+    return new Promise((resolve) => {
+      const cwd = s.candidatePath;
+      const fd = fs.openSync(outputPath, 'w');
+      let done = false;
+      let timer;
+      let child;
+      const finish = (exitCode, error) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try { fs.closeSync(fd); } catch {}
+        resolve({ exe: c.exe, args: c.args, exitCode, error: error || null, log: outputPath });
+      };
+      try {
+        child = spawn(c.exe, c.args, { cwd, windowsHide: true, stdio: ['ignore', fd, fd], shell: false });
+        child.on('error', (e) => finish(null, e.message));
+        child.on('close', (code) => finish(code, null));
+        timer = setTimeout(() => {
+          try { child.kill(); } catch {}
+          finish(null, 'verification timeout');
+        }, cfg.verificationTimeoutMinutes * 60000);
+      } catch (e) {
+        finish(null, e.message);
+      }
+    });
+  }
+
+  async function verifyConfigured(key, checks) {
+    must(
+      Array.isArray(checks) && checks.every((c) => str(c.exe) && Array.isArray(c.args) && c.args.every((x) => typeof x === 'string')),
+      'Invalid user-configured verification commands'
+    );
+    checkHead();
+    s.verifications ??= {};
+    let v = s.verifications[key];
+    if (v?.status === 'success') return true;
+    if (v?.status === 'intent' || v?.status === 'failed') {
+      note(`Verification incomplete/failed for ${key}; inspect logs and request verify-retry explicitly.`);
+      return false;
+    }
+    v = { sha: s.candidate, status: 'intent', results: [] };
+    s.verifications[key] = v;
+    save('verification-intent', { key, sha: v.sha });
+    for (const c of checks) {
+      const p = verificationResult(c, path.join(reportDir, `${key}-check-${v.results.length + 1}.log`));
+      let finished = false;
+      let result;
+      p.then((res) => { result = res; finished = true; });
+      while (!finished) {
+        await sleep(1000);
+        store.touch();
+        if (stop) note('Stop requested while verification runs; waiting for it to exit or timeout.');
+        try { await quotas(); } catch {}
+      }
+      v.results.push(result);
+      save('verification-result', { key, result });
+      if (result.exitCode !== 0 || result.error) {
+        v.status = 'failed';
+        save('verification-failed', { key });
+        note(`Verification failed: ${key}`);
+        return false;
+      }
+    }
+    checkHead();
+    v.status = 'success';
+    save('verification-success', { key });
+    return true;
+  }
+
+  // Rehydrate read-only projection from authoritative SQLite before any dispatch.
+  store.project(s);
+  projection(s);
+  console.log(`PhaseHerd Controller: ${s.runId} | ${dir}`);
+
+  while (!stop) {
+    if (Date.now() - lastBeat > 5000) {
+      store.touch();
+      lastBeat = Date.now();
+    }
+    try {
+      const ls = listAgents();
+      let changedStatus = false;
+      for (const a of s.agents) {
+        const status = lookup(a, ls)?.agent_status || 'unverified';
+        if (a.liveStatus !== status) {
+          a.liveStatus = status;
+          a.liveStatusAt = Date.now();
+          changedStatus = true;
+        }
+      }
+      if (changedStatus) save('agent-status');
+      await commands(ls);
+      guardLead(ls);
+      inspectContext(ls);
+      if (!(await gate(ls))) {
+        await sleep(opts.pollMs || 1500);
+        continue;
+      }
+
+      if (s.stage === 'PROVISION') {
+        ensureTree(s, { cwd: s.candidatePath, branch: s.candidateBranch }, save);
+        ensureTree(s, { cwd: s.supervisorPath, branch: s.supervisorBranch }, save);
+        for (const a of s.agents.filter((x) => x.role !== 'worker')) {
+          if (!lookup(a, listAgents())) await provision(s, a, save);
+        }
+        s.candidate = candidate();
+        updateMemory();
+        move('INTRO');
+        try { herdrCall('workspace', 'focus', s.workspaceId); } catch {}
+      } else if (s.stage === 'INTRO') {
+        const j = createJob(
+          'intro',
+          'intro',
+          role('lead'),
+          s.baseline,
+          `You are the sole user interface. Gather the project objective and acceptance criteria. With user approval, write UTF-8 JSON request at ${requestFile} with {"objective":"...","acceptance":["..."],"architecture":"optional architecture notes"}. Inspect the original checkout read-only. Then end your turn immediately: no active waiting, no direct prompts to other agents. The deterministic controller will take over.`
+        );
+        if (j.status === 'pending') await dispatch(j, ls);
+        if (fs.existsSync(requestFile) && ready(lookup(role('lead'), ls))) {
+          const r = readJson(requestFile);
+          must(str(r.objective) && Array.isArray(r.acceptance) && r.acceptance.length > 0 && r.acceptance.every(str), 'Invalid request.json');
+          s.request = r;
+          j.status = 'accepted';
+          j.report = { status: 'DONE', summary: 'User-approved request persisted on disk' };
+          atomicWrite(path.join(dir, 'architecture-memory.json'), {
+            source: 'Lead request',
+            architecture: r.architecture || null,
+            objective: r.objective,
+            acceptance: r.acceptance,
+          });
+          move('ROADMAP');
+        }
+      } else if (s.stage === 'ROADMAP') {
+        checkHead();
+        const j = createJob(
+          'roadmap',
+          'roadmap',
+          role('strategist'),
+          s.candidate,
+          'Read request and architecture memory. Produce an ordered roadmap of small independently reviewable phases. Scope each phase so the reviewer can validate the exact diff. Do not implement or dispatch. Each phase requires objective and acceptance criteria.'
+        );
+        const r = await progress(j, ls, (rep) => {
+          must(rep.status === 'DONE' && candidate() === j.inputSha, 'Invalid roadmap or candidate change');
+          roadmap(rep.phases, cfg);
+        });
+        if (r) {
+          s.roadmap = r.phases;
+          s.phaseIndex = 0;
+          s.revision = 1;
+          s.phaseBase = s.candidate;
+          s.phases = [];
+          move('PLAN');
+        }
+      } else if (s.stage === 'PLAN') {
+        checkHead();
+        const p = phase();
+        const id = `${prefix()}-plan`;
+        if (s.revision === 1 && !fs.existsSync(path.join(memoryDir, `phase-${p.id}-base.json`))) {
+          const idx = updateMemory();
+          atomicWrite(path.join(memoryDir, `phase-${p.id}-base.json`), idx);
+        }
+        const j = createJob(
+          id,
+          'plan',
+          role('strategist'),
+          s.candidate,
+          `Plan only phase ${JSON.stringify(p)}. Choose workerCount optimally (1..${cfg.maxWorkers}) and a dependency DAG. Use exact repo-relative scopes. Split tasks into small independently committable changes; declare dependencies for overlapping scopes. Profiles: ${JSON.stringify(cfg.workerProfiles.map((x) => ({ id: x.id, model: x.model, effort: x.variant || x.effort || 'provider-default' })))}. Review prior findings in controller state. Reuse existing symbols via code memory. No implementation or direct dispatch.`
+        );
+        const r = await progress(j, ls, (rep) => {
+          must(rep.status === 'DONE' && candidate() === j.inputSha, 'Plan changed candidate');
+          phasePlan(rep, cfg);
+        });
+        if (r) {
+          const plan = phasePlan(r, cfg);
+          s.batch = {
+            workerCount: plan.workerCount,
+            tasks: plan.tasks.map((t) => ({ ...t, jobId: `${prefix()}-task-${t.id}`, integrated: false })),
+          };
+          move('WORK');
+        }
+      } else if (s.stage === 'WORK') {
+        const tasks = s.batch.tasks;
+        if (s.mergeIntent) {
+          const j = s.jobs[s.mergeIntent.job];
+          must(j, 'Missing merge intent job');
+          if (!(await mergeTask(j, ls))) {
+            await supervise(ls);
+            await sleep(opts.pollMs || 1500);
+            continue;
+          }
+        }
+        checkHead();
+        if (s.memory?.sha !== s.candidate) updateMemory();
+        for (const t of tasks) {
+          if (t.integrated) continue;
+          const j = s.jobs[t.jobId];
+          if (!j) continue;
+          const a = agent(j.agent);
+          const r = await progress(j, ls, (rep) => verifyWorker(s, j, a, rep));
+          if (r && (await mergeTask(j, ls))) {
+            t.integrated = true;
+            save('dependency-satisfied', { task: t.id });
+          } else if (s.mergeIntent) {
+            break;
+          }
+        }
+        if (s.mergeIntent) {
+          await supervise(ls);
+          await sleep(opts.pollMs || 1500);
+          continue;
+        }
+        for (const t of tasks) {
+          if (s.jobs[t.jobId]?.integrated && !t.integrated) {
+            t.integrated = true;
+            save('dependency-recovered', { task: t.id });
+          }
+        }
+        if (tasks.every((t) => t.integrated)) {
+          move('REVIEW_PREP');
+          continue;
+        }
+        let active = tasks.filter((t) => !t.integrated && s.jobs[t.jobId]).length;
+        for (const t of tasks) {
+          if (active >= s.batch.workerCount) break;
+          if (t.integrated || s.jobs[t.jobId] || !t.dependsOn.every((d) => tasks.find((x) => x.id === d)?.integrated)) continue;
+          const a = await workerFor(t, listAgents());
+          if (!a) break;
+          checkHead();
+          must(clean(a.cwd) && git(a.cwd, 'branch', '--show-current') === a.branch, 'Worker worktree not clean or on unexpected branch');
+          if (head(a.cwd) !== s.candidate) git(a.cwd, 'merge', '--ff-only', s.candidate);
+          must(head(a.cwd) === s.candidate, 'Worker worktree baseline mismatch');
+          const j = createJob(
+            t.jobId,
+            'worker',
+            a,
+            s.candidate,
+            `Implement only assigned task ${JSON.stringify(t)}. Read the code-memory index and local source first; reuse existing symbols and check interfaces. Commit each change locally with exact trailers from job.trailers on EVERY commit. Report tests honestly, including unrun integration-only checks. Do not dispatch other agents or modify other worktrees.`,
+            { phase: phase().id, scope: t.scope, task: t.id }
+          );
+          await dispatch(j, listAgents());
+          active++;
+        }
+        await supervise(listAgents());
+      } else if (s.stage === 'REVIEW_PREP') {
+        checkHead();
+        const baseIdx = readJson(path.join(memoryDir, `phase-${phase().id}-base.json`));
+        const afterIdx = updateMemory();
+        const duplicates = newDuplicates(baseIdx, afterIdx);
+        const dupFile = path.join(memoryDir, `${prefix()}-review.json`);
+        atomicWrite(dupFile, {
+          base: s.phaseBase,
+          candidate: s.candidate,
+          phase: phase(),
+          duplicates,
+          memory: afterIdx.mode,
+          semanticGuarantee: false,
+          changed: changed(s.candidatePath, s.phaseBase, s.candidate),
+        });
+        s.duplicateReport = dupFile;
+        const slices = reviewSlices(
+          git(s.candidatePath, '-c', 'core.quotePath=false', 'diff', '--no-renames', '--numstat', s.phaseBase, s.candidate),
+          cfg.maxFilesPerReviewSlice || 20,
+          cfg.maxLinesPerReviewSlice || 1200
+        );
+        s.reviewSlices = slices;
+        s.sliceIndex = 0;
+        s.sliceReports = [];
+        if (slices.length > 1) {
+          atomicWrite(path.join(memoryDir, `${prefix()}-slices.json`), { candidate: s.candidate, slices });
+          move('REVIEW_SLICES');
+        } else {
+          move('REVIEW');
+        }
+      } else if (s.stage === 'REVIEW_SLICES') {
+        checkHead();
+        const slice = s.reviewSlices[s.sliceIndex];
+        const id = `${prefix()}-slice-${s.sliceIndex + 1}`;
+        const j = createJob(
+          id,
+          'review-slice',
+          role('reviewer'),
+          s.candidate,
+          `Review slice ${s.sliceIndex + 1} of phase ${phase().id} against base ${s.phaseBase}. Exact candidate ${s.candidate}. Inspect files ${JSON.stringify(slice.files.map((f) => f.file))}. No code edits. Approve slice only if no blocking findings.`,
+          { slice: s.sliceIndex + 1 }
+        );
+        const r = await progress(j, ls, (rep) => {
+          must(['APPROVED', 'CHANGES_REQUIRED'].includes(rep.status) && str(rep.summary) && validTests(rep) && Array.isArray(rep.findings) && candidate() === j.inputSha, 'Invalid slice review evidence');
+          must(rep.status === 'APPROVED' ? rep.findings.length === 0 && !rep.tests.some((t) => t.exitCode !== 0) : rep.findings.length > 0, 'Invalid slice verdict');
+        });
+        if (r) {
+          if (!s.sliceReports.some((x) => x.job === id)) {
+            s.sliceReports.push({ job: id, sha: s.candidate, report: r });
+          }
+          if (r.status === 'CHANGES_REQUIRED') {
+            s.reviewHistory.push({ phase: phase().id, revision: s.revision, sha: s.candidate, report: r, slice: s.sliceIndex + 1 });
+            if (s.revision >= cfg.maxReviewRounds) {
+              move('BLOCKED');
+              note('Slice review round limit reached');
+            } else {
+              s.findings = r.findings;
+              s.revision++;
+              move('PLAN');
+            }
+          } else {
+            s.sliceIndex++;
+            save('slice-reviewed', { id, status: r.status });
+            if (s.sliceIndex >= s.reviewSlices.length) move('REVIEW');
+          }
+        } else {
+          await supervise(ls);
+        }
+      } else if (s.stage === 'REVIEW') {
+        checkHead();
+        const id = `${prefix()}-review`;
+        const duplicates = readJson(s.duplicateReport).duplicates || [];
+        const j = createJob(
+          id,
+          'review',
+          role('reviewer'),
+          s.candidate,
+          `Independently review phase ${phase().id} diff ${s.phaseBase}..${s.candidate}. Use accepted slice reviews in controller state when present; verify acceptance criteria, scope, quality, security, tests, and architecture. Inspect ${s.duplicateReport} and disposition every duplicate candidate. Do not edit code. Run feasible checks with exact exit codes.`
+        );
+        const r = await progress(j, ls, (rep) => {
+          must(['APPROVED', 'CHANGES_REQUIRED'].includes(rep.status) && str(rep.summary) && validTests(rep) && Array.isArray(rep.findings) && candidate() === j.inputSha, 'Invalid review evidence or SHA');
+          if (rep.status === 'APPROVED') {
+            must(rep.findings.length === 0 && allSuccess(rep), 'Approval requires passing executed checks and zero findings');
+            must(
+              Array.isArray(rep.duplicateDispositions) &&
+                duplicates.every((d) => rep.duplicateDispositions.some((x) => x.key === d.key && str(x.reason))),
+              'Unresolved duplicate candidates'
+            );
+          } else {
+            must(rep.findings.length > 0, 'Rejection requires actionable findings');
+          }
+        });
+        if (r) {
+          s.reviewHistory.push({ phase: phase().id, revision: s.revision, sha: s.candidate, report: r });
+          if (r.status === 'APPROVED') {
+            s.currentReview = { jobId: j.id, sha: s.candidate, reviewer: role('reviewer').name };
+            move('PHASE_VERIFY');
+          } else if (s.revision >= cfg.maxReviewRounds) {
+            move('BLOCKED');
+            note('Review round limit reached; next phase blocked');
+          } else {
+            s.findings = r.findings;
+            s.revision++;
+            move('PLAN');
+          }
+        } else {
+          await supervise(ls);
+        }
+      } else if (s.stage === 'PHASE_VERIFY') {
+        checkHead();
+        must(s.currentReview.sha === s.candidate, 'Review SHA mismatch');
+        const key = `phase-${phase().id}-r${s.revision}`;
+        const checks = cfg.phaseChecks?.[phase().id] || [];
+        if (checks.length && !(await verifyConfigured(key, checks))) {
+          await sleep(opts.pollMs || 1500);
+          continue;
+        }
+        const tag = `phaseherd/${s.runId}/phase-${phase().id}`;
+        let existing = null;
+        try { existing = git(s.project, 'rev-parse', '--verify', `refs/tags/${tag}^{commit}`); } catch {}
+        if (existing) {
+          must(existing === s.candidate, 'Checkpoint tag mismatch');
+        } else {
+          save('checkpoint-intent', { tag, sha: s.candidate });
+          git(s.project, 'tag', tag, s.candidate);
+        }
+        if (!s.phases.some((p) => p.id === phase().id)) {
+          s.phases.push({
+            id: phase().id,
+            title: phase().title,
+            base: s.phaseBase,
+            sha: s.candidate,
+            tag,
+            review: s.currentReview,
+            checks: checks.length ? 'user-configured checks' : 'independent reviewer executed checks',
+          });
+          atomicWrite(path.join(dir, 'task-memory.json'), {
+            phases: s.phases,
+            findings: s.reviewHistory,
+            integrated: Object.values(s.jobs)
+              .filter((j) => j.integrated)
+              .map((j) => ({ id: j.id, agent: j.agent, provider: j.provider, commit: j.report.commit, sha: j.integrationSha })),
+          });
+          save('phase-approved', { phase: phase().id, sha: s.candidate });
+        }
+        store.backup(`phase-${phase().id}`);
+        move('NEXT');
+      } else if (s.stage === 'NEXT') {
+        checkHead();
+        if (s.phaseIndex + 1 < s.roadmap.length) {
+          s.phaseIndex++;
+          s.revision = 1;
+          s.phaseBase = s.candidate;
+          s.findings = [];
+          s.currentReview = null;
+          s.batch = null;
+          move('PLAN');
+        } else {
+          move('FINAL_VERIFY');
+        }
+      } else if (s.stage === 'FINAL_VERIFY') {
+        checkHead();
+        if (!cfg.verificationCommands?.length) {
+          note('Final verificationCommands is empty. Configure safe checks in .phaseherd/config.json, pause/exit, and resume. Final approval withheld.');
+          await sleep(opts.pollMs || 2000);
+          continue;
+        }
+        if (await verifyConfigured('final', cfg.verificationCommands)) move('FINAL');
+      } else if (s.stage === 'FINAL' || s.stage === 'BLOCKED') {
+        const approved = s.stage === 'FINAL';
+        if (approved) {
+          checkHead();
+          must(s.phases.length === s.roadmap.length && s.verifications?.final?.status === 'success', 'Final approval gates incomplete');
+        }
+        const summary = {
+          verdict: approved ? 'APPROVED' : 'NOT APPROVED',
+          candidate: s.candidate,
+          branch: s.candidateBranch,
+          phases: s.phases,
+          reviewHistory: s.reviewHistory,
+          verification: s.verifications || {},
+          contributions: Object.values(s.jobs)
+            .filter((j) => j.integrated)
+            .map((j) => ({
+              task: j.id,
+              agent: j.agent,
+              provider: j.provider,
+              model: j.model,
+              effort: j.effort,
+              commit: j.report.commit,
+              tests: j.report.tests,
+            })),
+          paused: s.paused,
+        };
+        atomicWrite(path.join(dir, 'final.json'), summary);
+        const langNote = reportLang === 'fa'
+          ? 'Save a UTF-8 HTML file with lang="fa" dir="rtl" as final-report.html inside stateDir.'
+          : 'Save a UTF-8 HTML file with lang="en" dir="ltr" as final-report.html inside stateDir.';
+        const j = createJob(
+          'final',
+          'final',
+          role('lead'),
+          s.candidate,
+          `Read ${path.join(dir, 'final.json')}. Provide a concise status summary. ${langNote} No automatic merge or push. Final verdict is ${summary.verdict}.`
+        );
+        const r = await progress(j, ls, (rep) =>
+          must(rep.status === 'DONE' && str(rep.summary) && fs.existsSync(path.join(dir, 'final-report.html')), 'Final report missing')
+        );
+        if (r) {
+          s.final = summary;
+          move('COMPLETE');
+          console.log(`Final evidence: ${path.join(dir, 'final.json')}`);
+          return;
+        }
+      } else if (s.stage === 'COMPLETE') {
+        console.log(`Already completed: ${path.join(dir, 'final.json')}`);
+        return;
+      } else {
+        throw Error(`Unknown workflow stage: ${s.stage}`);
+      }
+    } catch (e) {
+      note(e.message);
+    }
+    await sleep(opts.pollMs || 1500);
+  }
+
+  try { interrupts(listAgents(), 'controller stopping'); } catch {}
+  s.manualPause = true;
+  save('controller-stop');
+  console.log('Stopped. Durable state retained. Resume via: phaseherd resume');
+}
