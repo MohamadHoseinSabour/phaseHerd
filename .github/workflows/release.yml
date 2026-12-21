@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Security & leak scan
+        run: npm run security-scan
+
+      - name: Run tests
+        run: npm test
+
+      - name: Package release artifacts
+        run: npm run package
+
+      - name: Publish GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/phaseherd-*.zip
+            dist/phaseherd-*.tar.gz
+            dist/install.ps1
+            dist/install.sh
+            dist/SHA256SUMS.txt
+            dist/release-manifest.json
+          generate_release_notes: true

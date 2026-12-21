@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Configure git identity for test repos
+        run: |
+          git config --global user.name "CI Runner"
+          git config --global user.email "ci@local.invalid"
+
+      - name: Security & leak scan
+        run: npm run security-scan
+
+      - name: Syntax check all modules
+        shell: pwsh
+        run: |
+          Get-ChildItem -Recurse -Include *.mjs,*.cjs -Exclude node_modules,dist | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Run full mock test suite
+        run: npm test
+
+      - name: Verify release packaging
+        run: npm run package
+
+      - name: Verify installer syntax (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("install/install.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors -and $errors.Count -gt 0) { throw ($errors | Out-String) }
+          ./install/install.ps1 -DryRun -SkipDoctor -SkipInit
+
+      - name: Verify installer syntax (POSIX)
+        if: runner.os == 'Linux'
+        run: |
+          bash -n install/install.sh
+          bash install/install.sh --dry-run --skip-doctor --skip-init

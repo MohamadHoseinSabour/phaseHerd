@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "preset": "recommended",
+  "roles": {
+    "lead": { "provider": "codex", "profile": "gpt-01", "model": null, "effort": "high" },
+    "strategist": { "provider": "antigravity", "profile": "default", "model": null, "effort": "medium" },
+    "supervisor": { "provider": "antigravity", "profile": "default", "model": null, "effort": "low" },
+    "reviewer": { "provider": "codex", "profile": "gpt-02", "model": null, "effort": "high" },
+    "worker": { "provider": "opencode", "profile": "default", "model": "opencode/deepseek-v4.1-flash-free", "effort": "provider-default" }
+  },
+  "workerProfiles": [
+    { "id": "standard", "provider": "opencode", "model": "opencode/deepseek-v4.1-flash-free", "effort": "provider-default", "variant": null }
+  ],
+  "maxWorkers": 6,
+  "maxPhases": 30,
+  "maxTasksPerPhase": 20,
+  "maxReviewRounds": 3,
+  "maxRetries": 2,
+  "idleGraceSeconds": 30,
+  "blockedGraceSeconds": 90,
+  "jobTimeoutMinutes": 45,
+  "leadIdleGraceSeconds": 30,
+  "leadConsultMinutes": 5,
+  "contextCheckSeconds": 60,
+  "contextRotatePercent": 85,
+  "maxFilesPerReviewSlice": 20,
+  "maxLinesPerReviewSlice": 1200,
+  "quota": {
+    "policy": "strict",
+    "stopRemainingPercent": 5,
+    "dispatchRemainingPercent": 8,
+    "pollSeconds": 30,
+    "maxUsageErrorRetries": 1,
+    "agyCreditsDisabledConfirmed": false
+  },
+  "verificationTimeoutMinutes": 15,
+  "verificationCommands": [],
+  "phaseChecks": {},
+  "dashboardPort": 47631,
+  "reportLanguage": "en",
+  "codeMemory": {
+    "ctags": null,
+    "serenaEnabled": false,
+    "maxFiles": 20000,
+    "exclude": [".phaseherd", "node_modules", ".venv", "venv", "vendor", "dist", "build", "target", "coverage", ".git"]
+  },
+  "protectedPaths": [".phaseherd", "Herdr-Team", "Herdr-Team-V3"]
+}
