@@ -77,6 +77,8 @@ assert.equal(ocEffort.applied, false);
 // 6. Launch command builder uses only verified flags
 const codexCmd = getProvider('codex').buildLaunchCommand({ model: null, effort: 'high' });
 assert.ok(codexCmd.command.includes('-c model_reasoning_effort=high'));
+const codexXhighCmd = getProvider('codex').buildLaunchCommand({ model: null, effort: 'xhigh' });
+assert.ok(codexXhighCmd.command.includes('-c model_reasoning_effort=xhigh'));
 const agyCmd = getProvider('antigravity').buildLaunchCommand({ model: null, effort: 'medium' });
 assert.ok(agyCmd.command.includes('--effort medium'));
 const claudeCmd = getProvider('claude').buildLaunchCommand({ model: 'sonnet', effort: 'low' });

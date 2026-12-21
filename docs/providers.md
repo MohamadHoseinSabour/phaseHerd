@@ -22,7 +22,7 @@ Every adapter implements:
 
 ### OpenAI Codex CLI (`codex`)
 - **Auth check**: `codex login status` (with `CODEX_HOME` if configured).
-- **Effort flag**: `-c model_reasoning_effort=<low|medium|high>`.
+- **Effort flag**: `-c model_reasoning_effort=<low|medium|high|xhigh>`.
 - **Quota telemetry**: `codex app-server` JSON-RPC `account/rateLimits/read` (`account_quota`).
 - **Multi-profile**: Supported via separate `CODEX_HOME` directories registered in `%LOCALAPPDATA%\PhaseHerd\profiles.json`.
 - **Limitations**: No universal `models` listing subcommand; leave `model: null` for CLI default or set an explicit model ID.

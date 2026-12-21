@@ -103,7 +103,7 @@ export const codexAdapter = {
   capabilities: {
     modelsList: false,
     reasoningEffort: true,
-    supportedEfforts: ['low', 'medium', 'high'],
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
     quotaTelemetry: true,
     quotaType: 'account_quota',
     contextWindow: false,
