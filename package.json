@@ -1,0 +1,56 @@
+{
+  "name": "phaseherd",
+  "version": "1.0.0",
+  "description": "Local-first, resilient, provider-agnostic multi-agent software development orchestrator built around Herdr.",
+  "type": "module",
+  "main": "./src/cli.mjs",
+  "bin": {
+    "phaseherd": "./bin/phaseherd.mjs"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "roles/",
+    "examples/",
+    "install/",
+    "docs/",
+    "README.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md"
+  ],
+  "scripts": {
+    "start": "node ./bin/phaseherd.mjs",
+    "doctor": "node ./bin/phaseherd.mjs doctor",
+    "test": "node ./tests/run-all.mjs",
+    "test:unit": "node ./tests/unit.mjs",
+    "test:providers": "node ./tests/providers.mjs",
+    "test:doctor": "node ./tests/doctor.mjs",
+    "test:engine": "node ./tests/engine.mjs",
+    "test:guard": "node ./tests/guard.mjs",
+    "test:dashboard": "node ./tests/dashboard.mjs",
+    "test:lifecycle": "node ./tests/lifecycle.mjs",
+    "package": "node ./scripts/package-release.mjs",
+    "security-scan": "node ./scripts/security-scan.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MohamadHoseinSabour/phaseHerd.git"
+  },
+  "keywords": [
+    "herdr",
+    "multi-agent",
+    "orchestrator",
+    "codex",
+    "antigravity",
+    "claude-code",
+    "opencode",
+    "local-first",
+    "git-worktrees",
+    "sqlite"
+  ],
+  "license": "UNLICENSED",
+  "private": true
+}

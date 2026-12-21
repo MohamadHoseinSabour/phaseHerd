@@ -1,0 +1,25 @@
+# PhaseHerd local project config and runtime state
+.phaseherd/
+runs/
+dist/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+*.tmp-*
+
+# Legacy V2/V3 local folders
+Herdr-Team/
+Herdr-Team-V3/
+
+# Dependencies & OS artifacts
+node_modules/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Sensitive local profiles / env
+.env
+.env.*
+profiles.json
+auth.json
