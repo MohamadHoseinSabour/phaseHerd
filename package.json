@@ -51,6 +51,5 @@
     "git-worktrees",
     "sqlite"
   ],
-  "license": "UNLICENSED",
-  "private": true
+  "license": "Unlicense"
 }

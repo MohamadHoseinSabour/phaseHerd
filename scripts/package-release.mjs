@@ -6,6 +6,7 @@ import { PACKAGE_ROOT, packageVersion, win } from '../src/core.mjs';
 
 const INCLUDE = [
   'package.json',
+  'LICENSE',
   'README.md',
   'CHANGELOG.md',
   'CONTRIBUTING.md',
