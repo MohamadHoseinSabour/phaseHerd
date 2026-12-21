@@ -35,9 +35,7 @@ export function detectLegacyRuns(projectDir) {
   return found;
 }
 
-export function listActiveControllers() {
-  const lockFile = path.join(globalStateRoot(), 'controller.lock');
-  if (!fs.existsSync(lockFile)) return [];
+function inspectLockFile(lockFile) {
   try {
     const data = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
     let alive = false;
@@ -49,10 +47,31 @@ export function listActiveControllers() {
         if (e.code !== 'ESRCH') alive = true;
       }
     }
-    return [{ path: lockFile, ...data, alive }];
+    return { path: lockFile, ...data, alive };
   } catch {
-    return [{ path: lockFile, alive: null, error: 'Unreadable lock file' }];
+    return { path: lockFile, alive: null, error: 'Unreadable lock file' };
   }
+}
+
+export function listActiveControllers() {
+  const root = globalStateRoot();
+  const found = [];
+  const legacyLock = path.join(root, 'controller.lock');
+  if (fs.existsSync(legacyLock)) found.push(inspectLockFile(legacyLock));
+  const locksDir = path.join(root, 'locks');
+  if (fs.existsSync(locksDir)) {
+    for (const f of fs.readdirSync(locksDir)) {
+      if (f.endsWith('.lock')) found.push(inspectLockFile(path.join(locksDir, f)));
+    }
+  }
+  const projectsDir = path.join(root, 'projects');
+  if (fs.existsSync(projectsDir)) {
+    for (const key of fs.readdirSync(projectsDir)) {
+      const pLock = path.join(projectsDir, key, 'controller.lock');
+      if (fs.existsSync(pLock)) found.push(inspectLockFile(pLock));
+    }
+  }
+  return found;
 }
 
 export class Store {
@@ -143,10 +162,10 @@ export class Store {
   }
 
   enqueue(action, target = null) {
-    if (!['pause', 'resume', 'retry', 'rebind', 'verify-retry', 'lead-consult'].includes(action)) {
+    if (!['pause', 'resume', 'retry', 'rebind', 'verify-retry', 'lead-consult', 'escalate-task'].includes(action)) {
       throw Error(`Invalid control action: ${action}`);
     }
-    if (['retry', 'rebind', 'verify-retry'].includes(action) && (!target || typeof target !== 'string' || target.length > 150)) {
+    if (['retry', 'rebind', 'verify-retry', 'escalate-task'].includes(action) && (!target || typeof target !== 'string' || target.length > 150)) {
       throw Error(`A valid target is required for '${action}'`);
     }
     const id = randomBytes(12).toString('hex');

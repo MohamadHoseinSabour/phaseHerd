@@ -84,6 +84,54 @@ export function phasePlan(r, cfg) {
   return { workerCount: Math.min(r.workerCount, r.tasks.length), tasks: r.tasks };
 }
 
+export function isSafeScopePath(p) {
+  return (
+    str(p) &&
+    p.length < 256 &&
+    !p.includes('\\') &&
+    !p.startsWith('/') &&
+    !p.includes(':') &&
+    !p.split('/').includes('..') &&
+    !p.split('/').includes('.') &&
+    !p.split('/').includes('') &&
+    !RESERVED_PREFIXES.some((x) => p.toLowerCase() === x || p.toLowerCase().startsWith(x + '/'))
+  );
+}
+
+// Build a minimal targeted Fast Fix task list from <=2 structured review findings with valid scopes.
+// Returns null if findings are plain strings, too broad, or touch protected/reserved paths.
+export function buildFastFixPlan(findings, cfg, revision) {
+  if (!Array.isArray(findings) || findings.length === 0 || findings.length > 2) return null;
+  const protectedPaths = cfg.protectedPaths || [];
+  const profileId = cfg.workerProfiles?.[0]?.id;
+  if (!profileId) return null;
+  const scopes = [];
+  const notes = [];
+  for (const f of findings) {
+    if (!f || typeof f !== 'object' || !str(f.message) || !Array.isArray(f.scope) || !f.scope.length) {
+      return null;
+    }
+    for (const s of f.scope) {
+      if (!isSafeScopePath(s) || scoped(s, protectedPaths)) return null;
+      if (!scopes.includes(s)) scopes.push(s);
+    }
+    notes.push(f.message.trim());
+  }
+  return {
+    workerCount: 1,
+    tasks: [
+      {
+        id: `fastfix-r${revision}`,
+        objective: `Fast fix for review findings: ${notes.join(' | ')}`,
+        scope: scopes,
+        dependsOn: [],
+        profile: profileId,
+        fastFix: true,
+      },
+    ],
+  };
+}
+
 export function reviewSlices(numstat, limitFiles = 20, limitLines = 1200) {
   const rows = String(numstat || '')
     .split('\n')

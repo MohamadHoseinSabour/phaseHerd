@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 export const win = process.platform === 'win32';
@@ -149,14 +149,17 @@ export function normalizePathCmp(p) {
   return win ? resolved.toLowerCase() : resolved;
 }
 
-export function acquireLock(dir) {
+export function acquireLock(dir, filename = 'controller.lock', meta = {}) {
   fs.mkdirSync(dir, { recursive: true });
-  const p = path.join(dir, 'controller.lock');
+  const p = path.join(dir, filename);
   for (let i = 0; i < 2; i++) {
     try {
       const fd = fs.openSync(p, 'wx');
       try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, host: os.hostname(), startedAt: new Date().toISOString() }));
+        fs.writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, host: os.hostname(), startedAt: new Date().toISOString(), ...meta })
+        );
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
@@ -172,19 +175,49 @@ export function acquireLock(dir) {
       try {
         old = readJson(p);
       } catch {
-        throw Error(`Uncertain controller lock: inspect ${p}; never remove while any controller is running.`);
+        throw Error(`Uncertain lock: inspect ${p}; never remove while any controller is running.`);
       }
       if (old.host !== os.hostname() || !Number.isInteger(old.pid)) {
-        throw Error(`Controller lock belongs to an unknown host/process (${p}).`);
+        throw Error(`Lock belongs to an unknown host/process (${p}).`);
       }
       try {
         process.kill(old.pid, 0);
-        throw Error(`Controller already running (PID ${old.pid}).`);
+        const owner = old.accountKey ? ` for account '${old.accountKey}'` : old.project ? ` for project '${old.project}'` : '';
+        throw Error(`Controller already running${owner} (PID ${old.pid}).`);
       } catch (x) {
         if (x.code !== 'ESRCH') throw x;
       }
       fs.unlinkSync(p);
     }
   }
-  throw Error('Cannot acquire controller lock.');
+  throw Error(`Cannot acquire lock: ${p}`);
+}
+
+export function accountLockFilename(accountKey) {
+  const hash = createHash('sha256').update(String(accountKey)).digest('hex').slice(0, 16);
+  return `account-${hash}.lock`;
+}
+
+// Acquire a per-project lock plus deadlock-free sorted per-account locks so unrelated projects
+// using separate accounts can run concurrently while shared quota accounts remain serialized.
+export function acquireRunLocks(globalRoot, projectStateDir, accountKeys = [], projectDir = null) {
+  const locksDir = path.join(globalRoot, 'locks');
+  const uniqueAccounts = [...new Set((accountKeys || []).filter((k) => typeof k === 'string' && k.length > 0 && k !== 'opencode:free'))].sort();
+  const releases = [];
+  try {
+    releases.push(acquireLock(projectStateDir, 'controller.lock', { scope: 'project', project: projectDir }));
+    for (const accountKey of uniqueAccounts) {
+      releases.push(acquireLock(locksDir, accountLockFilename(accountKey), { scope: 'account', accountKey, project: projectDir }));
+    }
+    return () => {
+      for (const rel of releases.reverse()) {
+        try { rel(); } catch {}
+      }
+    };
+  } catch (e) {
+    for (const rel of releases.reverse()) {
+      try { rel(); } catch {}
+    }
+    throw e;
+  }
 }

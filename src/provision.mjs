@@ -164,7 +164,7 @@ export async function provision(s, a, save, { rebind = false, rotate = false } =
   save('pane-created', { agent: a.name, pane: a.paneId });
   projection(s);
 
-  herdrCall('pane', 'run', a.paneId, a.command);
+  herdrCall('pane', 'run', a.paneId, resumeCommandOrDefault(a));
 
   // Startup may require manual user trust/auth. Never auto-approve permissions.
   for (let i = 0; i < 30; i++) {
@@ -184,6 +184,22 @@ export async function provision(s, a, save, { rebind = false, rotate = false } =
   throw Error(`Agent not recognized by Herdr: ${a.label}; complete startup/trust prompts manually.`);
 }
 
+function resumeCommandOrDefault(a) {
+  if (a.sessionId) {
+    const adapter = getProvider(a.provider);
+    if (adapter && typeof adapter.buildResumeCommand === 'function') {
+      const resumed = adapter.buildResumeCommand({
+        model: a.model === 'provider-configured-default' ? null : a.model,
+        effort: a.effort === 'provider-default' ? null : a.effort,
+        variant: a.variant || null,
+        sessionId: a.sessionId,
+      });
+      if (resumed?.command) return resumed.command;
+    }
+  }
+  return a.command;
+}
+
 export async function createWorker(s, cfg, profileId, save) {
   const wp = cfg.workerProfiles.find((x) => x.id === profileId);
   if (!wp) throw Error(`Unknown worker profile: ${profileId}`);
@@ -193,23 +209,31 @@ export async function createWorker(s, cfg, profileId, save) {
   if (count >= cfg.maxWorkers) throw Error('Worker slot cap reached.');
   const n = count + 1;
   const suffix = `w${String(n).padStart(2, '0')}`;
-  const launch = adapter.buildLaunchCommand({
-    model: wp.model,
-    effort: wp.effort || null,
-    variant: wp.variant || null,
-  });
+  const mode = wp.mode === 'headless' && adapter.capabilities.headlessMode ? 'headless' : 'tui';
+  const effort = mode === 'headless'
+    ? adapter.resolveReasoningEffort(wp.variant || wp.effort || null, null, { mode: 'headless' })
+    : adapter.resolveReasoningEffort(wp.variant || wp.effort || null, null, { mode: 'tui' });
+  const launch = mode === 'headless'
+    ? { command: `opencode run --model ${wp.model}${effort.applied ? ` --variant ${effort.flagValue}` : ''}` }
+    : adapter.buildLaunchCommand({
+        model: wp.model,
+        effort: wp.effort || null,
+        variant: wp.variant || null,
+      });
   const a = {
     role: 'worker',
     name: `${s.runId}-${suffix}`,
-    label: `${adapter.displayName} ${suffix}`,
+    label: `${adapter.displayName} ${suffix}${mode === 'headless' ? ' (headless)' : ''}`,
     provider: adapter.id,
     providerName: adapter.displayName,
     profileId: wp.id,
     accountKey: adapter.accountKey({}),
     expected: adapter.herdrAgentName,
     model: wp.model,
-    effort: launch.effortInfo.value,
-    effortNote: launch.effortInfo.note || null,
+    variant: wp.variant || null,
+    mode,
+    effort: effort.value,
+    effortNote: effort.note || null,
     assignedProfile: wp.id,
     command: launch.command,
     profileEnv: {},
@@ -218,12 +242,52 @@ export async function createWorker(s, cfg, profileId, save) {
     base: head(s.candidatePath),
     paneId: null,
     terminalId: null,
+    provision: mode === 'headless' ? 'headless' : 'planned',
+  };
+  s.agents.push(a);
+  save('worker-allocated', { agent: a.name, profile: profileId, mode });
+  projection(s);
+  ensureTree(s, a, save);
+  if (mode !== 'headless') {
+    await provision(s, a, save);
+  }
+  return a;
+}
+
+export async function createEscalationAgent(s, cfg, sourceAgent, targetRole = 'strategist', save, profilesObj = loadProfiles()) {
+  const rc = cfg.roles[targetRole] || cfg.roles.lead;
+  const adapter = getProvider(rc.provider);
+  if (!adapter || !adapter.isPrimary) throw Error(`Cannot escalate to non-primary provider '${rc.provider}'`);
+  const profile = resolveRoleProfile(rc, profilesObj);
+  const launch = adapter.buildLaunchCommand({ model: rc.model || null, effort: 'high' });
+  const suffix = `esc-${Date.now().toString(36)}`;
+  const a = {
+    role: 'worker',
+    escalatedFrom: sourceAgent.name,
+    name: `${s.runId}-${suffix}`,
+    label: `Escalated Worker (${adapter.displayName})`,
+    provider: adapter.id,
+    providerName: adapter.displayName,
+    profileId: rc.profile || 'default',
+    accountKey: adapter.accountKey(profile),
+    expected: adapter.herdrAgentName,
+    mode: 'tui',
+    model: rc.model || 'provider-configured-default',
+    effort: launch.effortInfo.value,
+    effortNote: launch.effortInfo.note || null,
+    assignedProfile: null,
+    command: launch.command,
+    profileEnv: adapter.buildProfileEnv(profile),
+    cwd: sourceAgent.cwd,
+    branch: sourceAgent.branch,
+    base: sourceAgent.base,
+    paneId: null,
+    terminalId: null,
     provision: 'planned',
   };
   s.agents.push(a);
-  save('worker-allocated', { agent: a.name, profile: profileId });
+  save('escalation-agent-allocated', { agent: a.name, provider: adapter.id, from: sourceAgent.name });
   projection(s);
-  ensureTree(s, a, save);
   await provision(s, a, save);
   return a;
 }

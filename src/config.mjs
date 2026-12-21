@@ -56,6 +56,7 @@ export function createDefaultConfig({
         model: chosenRoles.worker?.model || workerModel,
         effort: chosenRoles.worker?.effort || 'provider-default',
         variant: null,
+        mode: 'tui',
       },
     ],
     maxWorkers: 6,
@@ -63,6 +64,8 @@ export function createDefaultConfig({
     maxTasksPerPhase: 20,
     maxReviewRounds: 3,
     maxRetries: 2,
+    fastFixEnabled: true,
+    deterministicIdleRetry: true,
     idleGraceSeconds: 30,
     blockedGraceSeconds: 90,
     jobTimeoutMinutes: 45,
@@ -188,6 +191,9 @@ export function validateConfig(cfg, { profiles = null, requireAgyConfirm = false
     must(isExplicitFreeModelId(wp.model), `Worker profile '${wp.id}' model '${wp.model}' is not an explicitly free OpenCode model ID. Paid fallback is forbidden.`);
     if (wp.variant != null) {
       must(typeof wp.variant === 'string' && /^[a-zA-Z0-9_-]+$/.test(wp.variant), `Invalid variant selector on workerProfile '${wp.id}'`);
+    }
+    if (wp.mode != null) {
+      must(['tui', 'headless'].includes(wp.mode), `Invalid mode '${wp.mode}' on workerProfile '${wp.id}' (must be 'tui' or 'headless')`);
     }
   }
 

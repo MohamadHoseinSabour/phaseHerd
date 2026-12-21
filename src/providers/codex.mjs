@@ -109,6 +109,8 @@ export const codexAdapter = {
     contextWindow: false,
     profileIsolation: true,
     sessionRecovery: 'herdr_pane',
+    sessionResume: true,
+    sessionResumeCommand: 'codex resume <session-id>',
     safeInterrupt: 'herdr_esc',
   },
 
@@ -187,6 +189,14 @@ export const codexAdapter = {
       args.push('--model', safeToken(model, 'model'));
     }
     return { command: [exe, ...args].join(' '), exe, args, effortInfo: resolvedEffort };
+  },
+
+  buildResumeCommand({ model = null, effort = null, sessionId = null } = {}) {
+    if (!sessionId) return null;
+    const base = this.buildLaunchCommand({ model, effort });
+    const safeId = safeToken(sessionId, 'sessionId');
+    const args = ['resume', safeId, ...base.args];
+    return { command: [base.exe, ...args].join(' '), exe: base.exe, args, effortInfo: base.effortInfo };
   },
 
   buildProfileEnv(profile = {}) {

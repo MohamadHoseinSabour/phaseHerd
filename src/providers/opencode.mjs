@@ -66,7 +66,8 @@ export const opencodeAdapter = {
   isPrimary: false,
   capabilities: {
     modelsList: true,
-    reasoningEffort: false, // TUI --help does not advertise --variant; only `opencode run` does.
+    reasoningEffort: false, // TUI --help does not advertise --variant; headless `opencode run` supports --variant.
+    headlessMode: true,
     supportedEfforts: [],
     variantMetadataAvailable: true,
     quotaTelemetry: false,
@@ -74,6 +75,8 @@ export const opencodeAdapter = {
     contextWindow: true,
     profileIsolation: false,
     sessionRecovery: 'herdr_pane',
+    sessionResume: true,
+    sessionResumeCommand: 'opencode --session <id>',
     safeInterrupt: 'herdr_esc',
   },
 
@@ -121,9 +124,9 @@ export const opencodeAdapter = {
     };
   },
 
-  resolveReasoningEffort(requested, modelInfo = null) {
+  resolveReasoningEffort(requested, modelInfo = null, { mode = 'tui' } = {}) {
     if (!requested || requested === 'provider-default') {
-      return { value: 'provider-default', applied: false, flagValue: null, note: 'Using provider-default variant in interactive OpenCode pane.' };
+      return { value: 'provider-default', applied: false, flagValue: null, note: 'Using provider-default variant.' };
     }
     const availableVariants = Array.isArray(modelInfo?.variants) ? modelInfo.variants : [];
     if (availableVariants.length && !availableVariants.includes(requested)) {
@@ -134,11 +137,20 @@ export const opencodeAdapter = {
         note: `Variant '${requested}' is not listed for ${modelInfo?.id || 'this model'} (available: ${availableVariants.join(', ')}); falling back to provider-default.`,
       };
     }
+    if (mode === 'headless') {
+      safeToken(requested, 'variant');
+      return {
+        value: requested,
+        applied: true,
+        flagValue: requested,
+        note: null,
+      };
+    }
     return {
       value: 'provider-default',
       applied: false,
       flagValue: null,
-      note: `OpenCode interactive TUI (--help) does not advertise a --variant flag; using provider-default for '${requested}'.`,
+      note: `OpenCode interactive TUI (--help) does not advertise a --variant flag; using provider-default for '${requested}'. Use worker profile mode="headless" to pass --variant via 'opencode run'.`,
     };
   },
 
@@ -147,8 +159,32 @@ export const opencodeAdapter = {
     const safeModel = safeToken(model, 'model');
     const args = ['--model', safeModel];
     const requested = variant || effort;
-    const effortInfo = this.resolveReasoningEffort(requested);
+    const effortInfo = this.resolveReasoningEffort(requested, null, { mode: 'tui' });
     return { command: [exe, ...args].join(' '), exe, args, effortInfo };
+  },
+
+  buildResumeCommand({ model = PREFERRED_FREE_MODEL, effort = null, variant = null, sessionId = null } = {}) {
+    if (!sessionId) return null;
+    const base = this.buildLaunchCommand({ model, effort, variant });
+    const safeId = safeToken(sessionId, 'sessionId');
+    const args = ['--session', safeId, ...base.args];
+    return { command: [base.exe, ...args].join(' '), exe: base.exe, args, effortInfo: base.effortInfo };
+  },
+
+  buildHeadlessCommand({ model = PREFERRED_FREE_MODEL, effort = null, variant = null, prompt = '', title = null, sessionId = null, cwd = null, modelInfo = null } = {}) {
+    const exe = `opencode${win ? '.cmd' : ''}`;
+    const safeModel = safeToken(model, 'model');
+    const requested = variant || effort;
+    const effortInfo = this.resolveReasoningEffort(requested, modelInfo, { mode: 'headless' });
+    const args = ['run', '--model', safeModel];
+    if (effortInfo.applied && effortInfo.flagValue) {
+      args.push('--variant', safeToken(effortInfo.flagValue, 'variant'));
+    }
+    if (cwd) args.push('--dir', cwd);
+    if (title) args.push('--title', title);
+    if (sessionId) args.push('--session', safeToken(sessionId, 'sessionId'));
+    if (prompt) args.push(prompt);
+    return { exe, args, effortInfo, command: [exe, ...args.slice(0, -1)].join(' ') };
   },
 
   buildProfileEnv() {

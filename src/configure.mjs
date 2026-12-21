@@ -18,6 +18,7 @@ import {
 import { getProvider, listPrimaryProviders } from './providers/index.mjs';
 import { PREFERRED_FREE_MODEL } from './providers/opencode.mjs';
 import { buildPresetRoles, describePreset, recommendAvailablePresets, ROLE_IDS } from './presets.mjs';
+import { detectSuggestedChecks } from './detect-checks.mjs';
 
 function detectInstalledMap(env = process.env) {
   const map = {};
@@ -263,6 +264,21 @@ export async function runConfigure({
     );
 
     const cfg = createDefaultConfig({ preset: chosenPreset, roles, workerModel, quotaPolicy, reportLanguage });
+    const suggestions = detectSuggestedChecks(projectDir);
+    if (suggestions.length) {
+      const pick = await askChoice(
+        rl,
+        'Detected candidate verification commands (optional — select whether to enable):',
+        [
+          { value: 'none', label: 'Keep empty for now (configure manually later)' },
+          { value: 'all', label: `Enable detected: ${suggestions.map((s) => s.label).join(', ')}` },
+        ],
+        0
+      );
+      if (pick === 'all') {
+        cfg.verificationCommands = suggestions.map((s) => s.command);
+      }
+    }
     const validation = validateConfig(cfg, { profiles });
     saveProfiles(profiles);
     saveProjectConfig(projectDir, cfg);

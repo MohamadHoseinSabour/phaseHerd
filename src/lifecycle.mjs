@@ -4,7 +4,8 @@ import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { PACKAGE_ROOT, acquireLock, atomicWrite, git, gitSoft, head, must, normalizePathCmp, packageVersion, readJson, win } from './core.mjs';
+import { PACKAGE_ROOT, acquireRunLocks, atomicWrite, git, gitSoft, head, must, normalizePathCmp, packageVersion, readJson, win } from './core.mjs';
+import { detectSuggestedChecks } from './detect-checks.mjs';
 import {
   PROJECT_CONFIG_DIR,
   configUsesProvider,
@@ -23,7 +24,7 @@ import {
 } from './store.mjs';
 import { detectHerdr, integrationStatus } from './herdr.mjs';
 import { getProvider } from './providers/index.mjs';
-import { evaluateQuotaGate, probeQuotas } from './quota.mjs';
+import { collectQuotaTargets, evaluateQuotaGate, probeQuotas } from './quota.mjs';
 import { initialAgents, projection } from './provision.mjs';
 import { engine } from './engine.mjs';
 import { runConfigure } from './configure.mjs';
@@ -51,6 +52,11 @@ export async function initProject({ projectDir = process.cwd(), preset = null, c
     if (!content.split(/\r?\n/).some((l) => l.trim() === '.phaseherd/' || l.trim() === '.phaseherd')) {
       console.log('Tip: Add ".phaseherd/" to your project .gitignore if you prefer not to track local team config.');
     }
+  }
+  const suggestions = detectSuggestedChecks(projectDir);
+  if (suggestions.length && (!cfg.verificationCommands || cfg.verificationCommands.length === 0)) {
+    console.log(`\nDetected candidate verification checks (not enabled automatically): ${suggestions.map((s) => s.label).join(', ')}`);
+    console.log('Add approved commands to verificationCommands in .phaseherd/config.json.');
   }
   console.log('\nInitialization complete. Next steps:');
   console.log('  1. phaseherd doctor');
@@ -137,8 +143,9 @@ export async function startWorkflow({ projectDir = process.cwd(), checkOnly = fa
 
   const root = projectStateRoot(projectDir);
   const pointer = currentPointerPath(projectDir);
-  fs.mkdirSync(globalStateRoot(), { recursive: true });
-  const release = acquireLock(globalStateRoot());
+  fs.mkdirSync(root, { recursive: true });
+  const accountKeys = collectQuotaTargets(cfg, profiles).map((t) => t.accountKey);
+  const release = acquireRunLocks(globalStateRoot(), root, accountKeys, projectDir);
   let db;
   try {
     let s;

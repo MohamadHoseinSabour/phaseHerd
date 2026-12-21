@@ -31,6 +31,8 @@ export const claudeAdapter = {
     contextWindow: false,
     profileIsolation: false,
     sessionRecovery: 'herdr_pane',
+    sessionResume: true,
+    sessionResumeCommand: 'claude --resume <id>',
     safeInterrupt: 'herdr_esc',
   },
 
@@ -105,6 +107,14 @@ export const claudeAdapter = {
       args.push('--model', safeToken(model, 'model'));
     }
     return { command: [exe, ...args].join(' '), exe, args, effortInfo: resolvedEffort };
+  },
+
+  buildResumeCommand({ model = null, effort = null, sessionId = null } = {}) {
+    if (!sessionId) return null;
+    const base = this.buildLaunchCommand({ model, effort });
+    const safeId = safeToken(sessionId, 'sessionId');
+    const args = ['--resume', safeId, ...base.args];
+    return { command: [base.exe, ...args].join(' '), exe: base.exe, args, effortInfo: base.effortInfo };
   },
 
   buildProfileEnv() {

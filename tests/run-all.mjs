@@ -8,6 +8,7 @@ const rootDir = path.resolve(testsDir, '..');
 const suites = [
   'unit.mjs',
   'providers.mjs',
+  'improvements.mjs',
   'doctor.mjs',
   'dashboard.mjs',
   'guard.mjs',

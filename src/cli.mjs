@@ -53,7 +53,7 @@ Commands:
   pause                     Queue a soft pause request for the active controller
   resume                    Clear pause flag and resume the controller
   retry <job-id>            Queue targeted retry for an idle, unaccepted job
-  recover <action> <target> Queue recovery action: retry | rebind | verify-retry | lead-consult
+  recover <action> <target> Queue recovery: retry | rebind | verify-retry | lead-consult | escalate-task
   dashboard                 Launch the localhost-only management dashboard
   update                    Show safe upgrade plan preserving config, DB, worktrees, checkpoints
   uninstall                 Safely remove PhaseHerd metadata (never touches source code)
@@ -154,7 +154,7 @@ export async function main(argv = process.argv.slice(2)) {
     case 'recover': {
       const action = positionals[0];
       const target = positionals[1] || null;
-      if (!action) throw Error('Usage: phaseherd recover <retry|rebind|verify-retry|lead-consult> [target]');
+      if (!action) throw Error('Usage: phaseherd recover <retry|rebind|verify-retry|lead-consult|escalate-task> [target]');
       enqueueControl({ projectDir, action, target });
       return;
     }

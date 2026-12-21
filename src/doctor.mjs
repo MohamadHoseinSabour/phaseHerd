@@ -8,6 +8,7 @@ import { PREFERRED_FREE_MODEL } from './providers/opencode.mjs';
 import { loadProfiles, loadProjectConfig, projectConfigPath, resolveRoleProfile, validateConfig } from './config.mjs';
 import { detectLegacyRuns, globalStateRoot, listActiveControllers } from './store.mjs';
 import { detectOptionalCodeMemoryTools } from './memory.mjs';
+import { detectSuggestedChecks } from './detect-checks.mjs';
 
 export const STATUS = {
   READY: 'Ready',
@@ -90,8 +91,10 @@ export async function runDoctor({ projectDir = process.cwd(), env = process.env,
   checks.push(checkItem(
     'Active controllers',
     active.length === 0 ? STATUS.READY : STATUS.CONFIG_REQUIRED,
-    active.length === 0 ? 'None running' : `Active controller lock found (PID ${active[0].pid})`,
-    active.length === 0 ? null : 'Stop the active controller before starting another run.'
+    active.length === 0
+      ? 'None running'
+      : active.map((c) => `${c.scope || 'global'} lock PID ${c.pid}${c.accountKey ? ` (${c.accountKey})` : ''}`).join('; '),
+    active.length === 0 ? null : 'Concurrent runs are allowed only when projects do not share quota accounts.'
   ));
   if (gitRepoOk) {
     const legacy = detectLegacyRuns(projectDir);
@@ -238,6 +241,17 @@ export async function runDoctor({ projectDir = process.cwd(), env = process.env,
               pAuth.remediation
             ));
           }
+        }
+      }
+      if (!cfg.verificationCommands?.length) {
+        const suggestions = detectSuggestedChecks(projectDir);
+        if (suggestions.length) {
+          checks.push(checkItem(
+            'Verification commands',
+            STATUS.CONFIG_REQUIRED,
+            `verificationCommands is empty. Detected candidates: ${suggestions.map((s) => s.label).join(', ')}`,
+            'Review and add approved commands to verificationCommands in .phaseherd/config.json.'
+          ));
         }
       }
       if (Object.values(cfg.roles || {}).some((r) => r.provider === 'antigravity') && !cfg.quota?.agyCreditsDisabledConfirmed) {

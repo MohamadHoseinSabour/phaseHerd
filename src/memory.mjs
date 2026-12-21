@@ -46,30 +46,13 @@ export function detectOptionalCodeMemoryTools(env = process.env) {
   };
 }
 
-export function indexCodebase(cwd, config = {}) {
-  const exclusions = config.exclude || [];
+function indexFileList(cwd, files, config = {}) {
   const warnings = [];
-  const files = git(cwd, 'ls-files', '-z')
-    .split('\0')
-    .filter(Boolean)
-    .filter((f) => CODE_EXT.test(f) && !exclusions.some((x) => f === x || f.startsWith(x + '/')))
-    .filter((f) => {
-      try {
-        const st = fs.lstatSync(path.join(cwd, f));
-        if (st.isFile() && st.size <= 2 * 1024 * 1024) return true;
-      } catch {}
-      warnings.push(f);
-      return false;
-    });
-
-  if (files.length > (config.maxFiles || 20000)) {
-    throw Error('Code memory file limit exceeded; narrow codeMemory.exclude deliberately');
-  }
-
   let rows = [];
   let mode = 'lexical';
 
   if (config.ctags) {
+    if (!files.length) return { rows: [], mode: 'ctags', warnings: [] };
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'phaseherd-ctags-'));
     try {
       const listFile = path.join(temp, 'files');
@@ -101,7 +84,7 @@ export function indexCodebase(cwd, config = {}) {
     for (const f of files) {
       const full = path.join(cwd, f);
       let st;
-      try { st = fs.lstatSync(full); } catch { continue; }
+      try { st = fs.lstatSync(full); } catch { warnings.push(f); continue; }
       if (!st.isFile() || st.size > 2 * 1024 * 1024) {
         warnings.push(f);
         continue;
@@ -125,14 +108,39 @@ export function indexCodebase(cwd, config = {}) {
     }
   }
 
+  return { rows, mode, warnings };
+}
+
+export function indexCodebase(cwd, config = {}) {
+  const exclusions = config.exclude || [];
+  const warnings = [];
+  const files = git(cwd, 'ls-files', '-z')
+    .split('\0')
+    .filter(Boolean)
+    .filter((f) => CODE_EXT.test(f) && !exclusions.some((x) => f === x || f.startsWith(x + '/')))
+    .filter((f) => {
+      try {
+        const st = fs.lstatSync(path.join(cwd, f));
+        if (st.isFile() && st.size <= 2 * 1024 * 1024) return true;
+      } catch {}
+      warnings.push(f);
+      return false;
+    });
+
+  if (files.length > (config.maxFiles || 20000)) {
+    throw Error('Code memory file limit exceeded; narrow codeMemory.exclude deliberately');
+  }
+
+  const { rows, mode, warnings: idxWarnings } = indexFileList(cwd, files, config);
   rows.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
   return {
     version: 1,
     sha: head(cwd),
     mode,
+    incremental: false,
     semanticGuarantee: false,
     files: files.length,
-    skipped: warnings,
+    skipped: [...warnings, ...idxWarnings],
     symbols: rows,
   };
 }
@@ -160,6 +168,72 @@ export function newDuplicates(before, after) {
 
 export function refreshMemory(cwd, config, outFile) {
   const data = indexCodebase(cwd, config);
+  atomicWrite(outFile, data);
+  return data;
+}
+
+// Incremental update: re-indexes only files changed since prevIndex.sha when safe.
+export function refreshMemoryIncremental(cwd, config, outFile, prevIndex = null) {
+  let prev = prevIndex;
+  if (!prev && fs.existsSync(outFile)) {
+    try { prev = JSON.parse(fs.readFileSync(outFile, 'utf8')); } catch { prev = null; }
+  }
+  const desiredMode = config?.ctags ? 'ctags' : 'lexical';
+  const currentSha = head(cwd);
+
+  if (prev && prev.sha === currentSha && prev.mode === desiredMode) {
+    return prev;
+  }
+
+  if (!prev || !prev.sha || prev.mode !== desiredMode || !Array.isArray(prev.symbols)) {
+    return refreshMemory(cwd, config, outFile);
+  }
+
+  let changedFiles;
+  try {
+    changedFiles = git(cwd, 'diff', '--no-renames', '--name-only', '-z', prev.sha, currentSha)
+      .split('\0')
+      .filter(Boolean);
+  } catch {
+    return refreshMemory(cwd, config, outFile);
+  }
+
+  // Fallback to full re-index for huge diffs.
+  if (prev.files > 0 && changedFiles.length > Math.max(200, prev.files * 0.5)) {
+    return refreshMemory(cwd, config, outFile);
+  }
+
+  const exclusions = config.exclude || [];
+  const changedSet = new Set(changedFiles);
+  const retained = prev.symbols.filter((s) => !changedSet.has(s.file));
+  const toReindex = changedFiles.filter((f) => {
+    if (!CODE_EXT.test(f) || exclusions.some((x) => f === x || f.startsWith(x + '/'))) return false;
+    try {
+      const st = fs.lstatSync(path.join(cwd, f));
+      return st.isFile() && st.size <= 2 * 1024 * 1024;
+    } catch {
+      return false;
+    }
+  });
+
+  const { rows: updatedRows, mode, warnings } = indexFileList(cwd, toReindex, config);
+  const symbols = [...retained, ...updatedRows].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  const trackedCount = git(cwd, 'ls-files', '-z')
+    .split('\0')
+    .filter((f) => f && CODE_EXT.test(f) && !exclusions.some((x) => f === x || f.startsWith(x + '/')))
+    .length;
+
+  const data = {
+    version: 1,
+    sha: currentSha,
+    mode,
+    incremental: true,
+    updatedFiles: changedFiles.length,
+    semanticGuarantee: false,
+    files: trackedCount,
+    skipped: warnings,
+    symbols,
+  };
   atomicWrite(outFile, data);
   return data;
 }

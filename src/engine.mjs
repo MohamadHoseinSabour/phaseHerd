@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { atomicWrite, clean, git, head, must, readJson, sleep } from './core.mjs';
+import { atomicWrite, clean, git, head, must, readJson, resolveBin, sleep, spawnArgsFor } from './core.mjs';
 import { herdrCall, listAgents, liveFor, ready, readVisible, sendPrompt, sendSoftInterrupt } from './herdr.mjs';
 import { evaluateQuotaGate, probeQuotas } from './quota.mjs';
-import { phasePlan, reviewSlices, roadmap, scoped, shaOK, str } from './plan.mjs';
-import { createWorker, ensureTree, projection, provision, reprofileWorker } from './provision.mjs';
-import { newDuplicates, refreshMemory } from './memory.mjs';
+import { buildFastFixPlan, phasePlan, reviewSlices, roadmap, scoped, shaOK, str } from './plan.mjs';
+import { createEscalationAgent, createWorker, ensureTree, projection, provision, reprofileWorker } from './provision.mjs';
+import { newDuplicates, refreshMemoryIncremental } from './memory.mjs';
+import { getProvider } from './providers/index.mjs';
 import { parseContext } from './context.mjs';
 
 const ancestry = (cwd, a, b) => {
@@ -100,7 +101,20 @@ export async function engine(store, s, cfg, opts = {}) {
   const agent = (n) => s.agents.find((a) => a.name === n);
   const phase = () => s.roadmap?.[s.phaseIndex];
   const prefix = () => (phase() ? `p-${phase().id}-r${s.revision}` : 'run');
-  const lookup = (a, ls) => liveFor(a, ls);
+  const lookup = (a, ls) => {
+    if (!a) return null;
+    if (a.mode === 'headless') {
+      const proc = headlessProcs.get(a.name);
+      return {
+        pane_id: `headless:${a.name}`,
+        terminal_id: `headless:${a.name}`,
+        agent: a.expected,
+        name: a.name,
+        agent_status: proc && !proc.exited ? 'working' : 'idle',
+      };
+    }
+    return liveFor(a, ls);
+  };
   const candidate = () => {
     must(git(s.candidatePath, 'branch', '--show-current') === s.candidateBranch, 'Unexpected candidate branch');
     must(clean(s.candidatePath), 'Candidate worktree is dirty; preserve and inspect merge state');
@@ -114,6 +128,7 @@ export async function engine(store, s, cfg, opts = {}) {
   let cachedQuota = null;
   let stop = false;
   let lastBeat = 0;
+  const headlessProcs = new Map();
   const onSig = () => { stop = true; };
   process.once('SIGINT', onSig);
   process.once('SIGTERM', onSig);
@@ -127,10 +142,11 @@ export async function engine(store, s, cfg, opts = {}) {
   };
 
   function updateMemory() {
-    const idx = refreshMemory(s.candidatePath, cfg.codeMemory || {}, currentMemory);
+    const idx = refreshMemoryIncremental(s.candidatePath, cfg.codeMemory || {}, currentMemory);
     s.memory = {
       sha: idx.sha,
       mode: idx.mode,
+      incremental: Boolean(idx.incremental),
       semanticGuarantee: false,
       symbols: idx.symbols.length,
       files: idx.files,
@@ -170,6 +186,20 @@ export async function engine(store, s, cfg, opts = {}) {
   function interrupts(ls, why) {
     s.interrupts ??= {};
     for (const a of s.agents) {
+      if (a.mode === 'headless') {
+        const proc = headlessProcs.get(a.name);
+        if (proc && !proc.exited && !s.interrupts[a.name]) {
+          s.interrupts[a.name] = { at: Date.now(), why };
+          save('interrupt-intent', { agent: a.name, why, mode: 'headless' });
+          try {
+            proc.child.kill('SIGTERM');
+            save('interrupt-requested', { agent: a.name, mode: 'headless' });
+          } catch {
+            note(`Unable to terminate headless worker ${a.name}.`);
+          }
+        }
+        continue;
+      }
       const l = lookup(a, ls);
       if (l?.agent_status === 'working' && !s.interrupts[a.terminalId]) {
         s.interrupts[a.terminalId] = { at: Date.now(), why };
@@ -341,6 +371,60 @@ export async function engine(store, s, cfg, opts = {}) {
     atomicWrite(specPath, spec);
     save('dispatch-intent', { id: j.id, attempt: j.attempt });
     const prompt = `Controller job ${j.id} attempt ${j.attempt}. Read ${JSON.stringify(specPath)} and ${JSON.stringify(path.join(s.kit, 'roles', `${a.role}.md`))}. Follow the job spec exactly. Only the controller dispatches. Write the specified report atomically, then stop. Do not wait actively or launch another agent. Preserve partial work on resume.`;
+    if (a.mode === 'headless') {
+      const adapter = getProvider(a.provider);
+      if (!adapter || typeof adapter.buildHeadlessCommand !== 'function') {
+        issue(j, `Provider '${a.provider}' does not support headless execution`, 'session');
+        return false;
+      }
+      const cmdSpec = adapter.buildHeadlessCommand({
+        model: a.model,
+        variant: a.variant || (a.effort !== 'provider-default' ? a.effort : null),
+        cwd: a.cwd,
+        title: `${j.id}-a${j.attempt}`,
+        prompt,
+      });
+      const bin = resolveBin(a.provider, process.env) || cmdSpec.exe;
+      const spawnSpec = spawnArgsFor(bin, cmdSpec.args);
+      const logPath = path.join(reportDir, `${j.id}-a${j.attempt}-headless.log`);
+      const fd = fs.openSync(logPath, 'w');
+      try {
+        const child = spawn(spawnSpec.exe, spawnSpec.args, {
+          cwd: a.cwd,
+          env: {
+            ...process.env,
+            PHASEHERD_MANIFEST: path.join(dir, 'manifest.json'),
+            GIT_AUTHOR_NAME: a.name,
+            GIT_AUTHOR_EMAIL: `${a.name}@local.invalid`,
+            GIT_COMMITTER_NAME: a.name,
+            GIT_COMMITTER_EMAIL: `${a.name}@local.invalid`,
+          },
+          stdio: ['ignore', fd, fd],
+          windowsHide: true,
+          windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
+        });
+        const tracker = { child, exited: false, exitCode: null, logPath };
+        child.on('exit', (code) => {
+          tracker.exited = true;
+          tracker.exitCode = code;
+          try { fs.closeSync(fd); } catch {}
+        });
+        child.on('error', (err) => {
+          tracker.exited = true;
+          tracker.error = err.message;
+          try { fs.closeSync(fd); } catch {}
+        });
+        headlessProcs.set(a.name, tracker);
+        j.status = 'sent';
+        j.headlessLog = logPath;
+        save('dispatch-sent', { id: j.id, attempt: j.attempt, mode: 'headless' });
+        return true;
+      } catch (err) {
+        try { fs.closeSync(fd); } catch {}
+        issue(j, `Headless dispatch failed: ${err.message}`, 'uncertain');
+        return false;
+      }
+    }
     try {
       sendPrompt(a.name, prompt);
       j.status = 'sent';
@@ -435,6 +519,24 @@ export async function engine(store, s, cfg, opts = {}) {
       if (j.attempt >= 1 + cfg.maxRetries) {
         note(`Retry limit reached for ${j.id}`);
         continue;
+      }
+      // Deterministic first-idle retry: save a Supervisor LLM turn on a clean first idle exit with no report.
+      if (
+        cfg.deterministicIdleRetry !== false &&
+        j.issueKind === 'idle' &&
+        j.attempt === 1 &&
+        !j.deterministicRetried &&
+        !readReport(j) &&
+        ready(lookup(agent(j.agent), ls))
+      ) {
+        j.deterministicRetried = true;
+        save('deterministic-retry', { id: j.id, attempt: j.attempt, reason: 'first idle without report' });
+        try {
+          retry(j, ls, 'deterministic first-idle recovery', 'Inspect worktree and finish the assigned report.');
+          return;
+        } catch (e) {
+          note(`${j.id}: deterministic retry skipped (${e.message})`);
+        }
       }
       if (j.supervisedAttempt === j.attempt || Date.now() < (j.superviseAfter || 0)) continue;
       const n = (j.supervisorCountAttempt === j.attempt ? j.supervisorCount : 0) || 0;
@@ -563,7 +665,23 @@ export async function engine(store, s, cfg, opts = {}) {
           const a = agent(c.target);
           must(a, 'Unknown agent');
           must(await gate(ls), 'Quota/paused gate not met');
-          await provision(s, a, save, { rebind: true });
+          if (a.mode !== 'headless') await provision(s, a, save, { rebind: true });
+        } else if (c.action === 'escalate-task') {
+          const j = s.jobs[c.target];
+          must(j && j.kind === 'worker' && ['intent', 'sent', 'pending'].includes(j.status), 'Only an unaccepted worker job can be escalated');
+          const oldAgent = agent(j.agent);
+          must(oldAgent && ready(lookup(oldAgent, ls)), 'Current worker must be verified idle before escalation');
+          must(await gate(ls), 'Quota/paused gate not met');
+          const escAgent = await createEscalationAgent(s, cfg, oldAgent, 'strategist', save, opts.profiles);
+          j.escalatedFromAgent = oldAgent.name;
+          j.agent = escAgent.name;
+          j.status = 'pending';
+          j.body += '\nOperator-approved escalation: continue this task on the preserved worktree and branch using higher-capability reasoning. Preserve all prior commits and edits.';
+          delete j.issue;
+          delete j.issueAt;
+          delete j.issueKind;
+          delete j.blockedSince;
+          save('task-escalated', { id: j.id, from: oldAgent.name, to: escAgent.name, provider: escAgent.provider });
         }
       } catch (e) {
         result = `Rejected: ${e.message}`;
@@ -576,7 +694,7 @@ export async function engine(store, s, cfg, opts = {}) {
   }
 
   function inspectContext(ls) {
-    for (const a of s.agents.filter((x) => x.role === 'worker')) {
+    for (const a of s.agents.filter((x) => x.role === 'worker' && x.mode !== 'headless')) {
       if (!lookup(a, ls) || Date.now() - (a.contextCheckedAt || 0) < (cfg.contextCheckSeconds || 60) * 1000) continue;
       a.contextCheckedAt = Date.now();
       const c = parseContext(readVisible(a.name, 12));
@@ -630,6 +748,10 @@ export async function engine(store, s, cfg, opts = {}) {
       (a) => a.role === 'worker' && a.assignedProfile === task.profile && !activeFor(a.name)
     );
     for (const a of compatible) {
+      if (a.mode === 'headless') {
+        if (ready(lookup(a, ls))) return a;
+        continue;
+      }
       if (a.provision !== 'started') {
         ensureTree(s, a, save);
         await provision(s, a, save);
@@ -1053,7 +1175,17 @@ export async function engine(store, s, cfg, opts = {}) {
             } else {
               s.findings = r.findings;
               s.revision++;
-              move('PLAN');
+              const fastPlan = cfg.fastFixEnabled !== false ? buildFastFixPlan(r.findings, cfg, s.revision) : null;
+              if (fastPlan) {
+                s.batch = {
+                  workerCount: fastPlan.workerCount,
+                  tasks: fastPlan.tasks.map((t) => ({ ...t, jobId: `${prefix()}-task-${t.id}`, integrated: false })),
+                };
+                save('review-fast-fix', { phase: phase().id, revision: s.revision, scope: fastPlan.tasks[0].scope });
+                move('WORK');
+              } else {
+                move('PLAN');
+              }
             }
           } else {
             s.sliceIndex++;
@@ -1098,7 +1230,17 @@ export async function engine(store, s, cfg, opts = {}) {
           } else {
             s.findings = r.findings;
             s.revision++;
-            move('PLAN');
+            const fastPlan = cfg.fastFixEnabled !== false ? buildFastFixPlan(r.findings, cfg, s.revision) : null;
+            if (fastPlan) {
+              s.batch = {
+                workerCount: fastPlan.workerCount,
+                tasks: fastPlan.tasks.map((t) => ({ ...t, jobId: `${prefix()}-task-${t.id}`, integrated: false })),
+              };
+              save('review-fast-fix', { phase: phase().id, revision: s.revision, scope: fastPlan.tasks[0].scope });
+              move('WORK');
+            } else {
+              move('PLAN');
+            }
           }
         } else {
           await supervise(ls);
