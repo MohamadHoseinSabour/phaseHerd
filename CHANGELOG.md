@@ -2,7 +2,7 @@
 
 All notable changes to PhaseHerd are documented in this file.
 
-## [1.0.0] — Unreleased
+## [1.0.0] — 2026-12-21
 
 Transformed from `Herdr-Team-V3` into a reusable, provider-agnostic, open-source project.
 

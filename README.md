@@ -25,12 +25,12 @@
 
 ### در PowerShell
 ```powershell
-$v="1.0.0"; $f="$env:TEMP\phaseherd-install.ps1"; Invoke-WebRequest "https://github.com/MohamadHoseinSabour/phaseHerd/releases/download/v$v/install.ps1" -OutFile $f; powershell -ExecutionPolicy Bypass -File $f -Version $v -Launch
+[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $v="1.0.0"; $f="$env:TEMP\phaseherd-install.ps1"; Invoke-WebRequest "https://github.com/MohamadHoseinSabour/phaseHerd/releases/download/v$v/install.ps1" -OutFile $f -UseBasicParsing; powershell -ExecutionPolicy Bypass -File $f -Version $v -Launch
 ```
 
 ### در CMD
 ```cmd
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$v='1.0.0'; $f=Join-Path $env:TEMP 'phaseherd-install.ps1'; Invoke-WebRequest ('https://github.com/MohamadHoseinSabour/phaseHerd/releases/download/v'+$v+'/install.ps1') -OutFile $f; & $f -Version $v -Launch"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $v='1.0.0'; $f=Join-Path $env:TEMP 'phaseherd-install.ps1'; Invoke-WebRequest ('https://github.com/MohamadHoseinSabour/phaseHerd/releases/download/v'+$v+'/install.ps1') -OutFile $f -UseBasicParsing; & $f -Version $v -Launch"
 ```
 
 > اگر فقط می‌خواهید نصب و پیکربندی شود و فعلاً اجرا نشود، `-Launch` را حذف کنید. پس از نصب، هر بار فقط کافی است در ریشه پروژه اجرا کنید:

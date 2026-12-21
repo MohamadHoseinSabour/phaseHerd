@@ -49,6 +49,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+# Ensure TLS 1.2 for Windows PowerShell 5.1 when downloading from GitHub Releases.
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 
 function Write-Step($Message) {
     Write-Host "[PhaseHerd] $Message" -ForegroundColor Cyan
