@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createDefaultConfig, validateConfig } from '../src/config.mjs';
-import { buildPresetRoles, recommendAvailablePresets } from '../src/presets.mjs';
+import { buildPresetRoles, distributeCodexProfiles, recommendAvailablePresets } from '../src/presets.mjs';
 import { collectQuotaTargets } from '../src/quota.mjs';
 import { getProvider } from '../src/providers/index.mjs';
 
@@ -98,5 +98,11 @@ assert.equal(recRoles.worker.provider, 'opencode');
 // 8. Antigravity confirmation only required when Antigravity is actually used
 assert.throws(() => validateConfig(createDefaultConfig({ preset: 'antigravity-opencode' }), { requireAgyConfirm: true }), /agyCreditsDisabledConfirmed/);
 assert.equal(validateConfig(createDefaultConfig({ preset: 'codex-opencode' }), { requireAgyConfirm: true }).valid, true);
+
+// 9. Explicit balanced distribution across 1, 2, 3, and 4 Codex profiles (no silent rotation)
+assert.deepEqual(distributeCodexProfiles(['a']), { lead: 'a', reviewer: 'a', strategist: 'a', supervisor: 'a' });
+assert.deepEqual(distributeCodexProfiles(['gpt-01', 'gpt-02']), { lead: 'gpt-01', supervisor: 'gpt-01', reviewer: 'gpt-02', strategist: 'gpt-02' });
+assert.deepEqual(distributeCodexProfiles(['a', 'b', 'c']), { lead: 'a', reviewer: 'b', strategist: 'c', supervisor: 'c' });
+assert.deepEqual(distributeCodexProfiles(['a', 'b', 'c', 'd']), { lead: 'a', reviewer: 'b', strategist: 'c', supervisor: 'd' });
 
 console.log('PASS providers: all 5 presets, shared account dedup, unsupported effort fallback, quota policies, launch commands');

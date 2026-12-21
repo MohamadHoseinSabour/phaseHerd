@@ -16,7 +16,7 @@ import {
 } from './config.mjs';
 import { getProvider, listPrimaryProviders } from './providers/index.mjs';
 import { PREFERRED_FREE_MODEL } from './providers/opencode.mjs';
-import { buildPresetRoles, describePreset, recommendAvailablePresets, ROLE_IDS } from './presets.mjs';
+import { buildPresetRoles, describePreset, distributeCodexProfiles, recommendAvailablePresets, ROLE_IDS } from './presets.mjs';
 import { detectSuggestedChecks } from './detect-checks.mjs';
 import { formatRoleTable, promptText, selectMenu } from './ui.mjs';
 
@@ -34,11 +34,33 @@ function discoverCodexProfiles(profilesObj) {
       found.push(k.slice('codex:'.length));
     }
   }
-  for (const name of ['gpt-01', 'gpt-02']) {
-    const dir = expandHome(`~/.codex-accounts/${name}`);
-    if (fs.existsSync(dir) && !found.includes(name)) found.push(name);
+  const accountsRoot = expandHome('~/.codex-accounts');
+  if (fs.existsSync(accountsRoot)) {
+    try {
+      const entries = fs.readdirSync(accountsRoot, { withFileTypes: true })
+        .filter((e) => e.isDirectory())
+        .map((e) => e.name)
+        .sort();
+      for (const name of entries) {
+        if (!found.includes(name)) found.push(name);
+      }
+    } catch {}
   }
-  return found;
+  return found.sort();
+}
+
+function registerDiscoveredCodexProfiles(profiles, names) {
+  let changed = false;
+  for (const name of names) {
+    if (!name || name === 'default') continue;
+    const key = `codex:${name}`;
+    const dir = expandHome(`~/.codex-accounts/${name}`);
+    if (fs.existsSync(dir) && !profiles.profiles[key]) {
+      profiles.profiles[key] = { codexHome: dir };
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 async function pickModelForProvider(adapter, currentModel, env = process.env) {
@@ -74,10 +96,32 @@ async function editPrimaryRole(roleId, current, installedPrimaryIds, profiles, e
 
   let profile = current?.provider === providerId ? (current?.profile || 'default') : 'default';
   if (adapter.capabilities.profileIsolation) {
-    profile = await promptText(`Profile name for '${roleId}' (${adapter.displayName})`, profile);
+    const known = discoverCodexProfiles(profiles);
+    if (known.length) {
+      const pOpts = [
+        { value: 'default', label: 'default (system CODEX_HOME)' },
+        ...known.map((name) => ({ value: name, label: name })),
+        { value: '__custom__', label: 'Enter custom profile name...' },
+      ];
+      const picked = await selectMenu(
+        `Profile for '${roleId}' (${adapter.displayName}):`,
+        pOpts,
+        Math.max(0, pOpts.findIndex((o) => o.value === profile))
+      );
+      profile = picked === '__custom__'
+        ? await promptText(`Custom profile name for '${roleId}'`, profile)
+        : picked;
+    } else {
+      profile = await promptText(`Profile name for '${roleId}' (${adapter.displayName})`, profile);
+    }
     if (profile !== 'default' && !profiles.profiles[`${providerId}:${profile}`]) {
-      const dirAns = await promptText(`CODEX_HOME path for profile '${profile}' (leave blank for default)`, '');
-      if (dirAns) profiles.profiles[`${providerId}:${profile}`] = { codexHome: expandHome(dirAns) };
+      const candidateDir = expandHome(`~/.codex-accounts/${profile}`);
+      if (fs.existsSync(candidateDir)) {
+        profiles.profiles[`${providerId}:${profile}`] = { codexHome: candidateDir };
+      } else {
+        const dirAns = await promptText(`CODEX_HOME path for profile '${profile}' (leave blank for default)`, '');
+        if (dirAns) profiles.profiles[`${providerId}:${profile}`] = { codexHome: expandHome(dirAns) };
+      }
     }
   }
 
@@ -209,11 +253,15 @@ export async function runConfigure({
     const workerModel = freeIds.includes(PREFERRED_FREE_MODEL) ? PREFERRED_FREE_MODEL : (freeIds[0] || PREFERRED_FREE_MODEL);
     const info = describePreset(chosenPreset);
     const chosenSingle = codexProfiles[0] || 'default';
+    const codexProfilesMap = chosenPreset === 'codex-opencode' && codexProfiles.length > 1
+      ? distributeCodexProfiles(codexProfiles)
+      : null;
     const roles = buildPresetRoles(chosenPreset, {
       workerModel,
-      codexLeadProfile: codexProfiles.includes('gpt-01') ? 'gpt-01' : 'default',
-      codexReviewerProfile: codexProfiles.includes('gpt-02') ? 'gpt-02' : 'default',
+      codexLeadProfile: codexProfiles[0] || 'gpt-01',
+      codexReviewerProfile: codexProfiles[1] || codexProfiles[0] || 'gpt-02',
       codexSingleProfile: chosenSingle,
+      codexProfilesMap,
     });
     const cfg = createDefaultConfig({
       preset: chosenPreset,
@@ -221,17 +269,9 @@ export async function runConfigure({
       workerModel,
       quotaPolicy: info?.defaultQuotaPolicy || 'conservative',
     });
-    let profilesChanged = false;
-    if (chosenPreset === 'recommended' || (chosenPreset === 'codex-opencode' && chosenSingle !== 'default')) {
-      for (const name of ['gpt-01', 'gpt-02']) {
-        const dir = expandHome(`~/.codex-accounts/${name}`);
-        if (fs.existsSync(dir) && !profiles.profiles[`codex:${name}`]) {
-          profiles.profiles[`codex:${name}`] = { codexHome: dir };
-          profilesChanged = true;
-        }
-      }
+    if (registerDiscoveredCodexProfiles(profiles, codexProfiles)) {
+      saveProfiles(profiles);
     }
-    if (profilesChanged) saveProfiles(profiles);
     const validation = validateConfig(cfg, { profiles });
     saveProjectConfig(projectDir, cfg);
     console.log(`Configured preset '${chosenPreset}' at ${projectConfigPath(projectDir)}`);
@@ -282,11 +322,31 @@ export async function runConfigure({
       : (freeModels[0]?.id || PREFERRED_FREE_MODEL);
     const basePreset = chosenPreset === 'custom' ? (availablePresets[0] || 'codex-opencode') : chosenPreset;
     const chosenSingle = codexProfiles[0] || 'default';
+    let codexProfilesMap = null;
+    if (basePreset === 'codex-opencode' && codexProfiles.length > 1) {
+      const dist = distributeCodexProfiles(codexProfiles);
+      const modePick = await selectMenu(
+        `Detected ${codexProfiles.length} Codex profiles (${codexProfiles.join(', ')}). How should roles be assigned?`,
+        [
+          {
+            value: 'balanced',
+            label: `Distribute explicitly across accounts (lead:${dist.lead}, supervisor:${dist.supervisor}, reviewer:${dist.reviewer}, strategist:${dist.strategist})`,
+          },
+          {
+            value: 'single',
+            label: `Keep all 4 roles on single profile '${chosenSingle}'`,
+          },
+        ],
+        0
+      );
+      if (modePick === 'balanced') codexProfilesMap = dist;
+    }
     const roles = buildPresetRoles(basePreset, {
       workerModel: defaultWorkerModel,
-      codexLeadProfile: codexProfiles.includes('gpt-01') ? 'gpt-01' : 'default',
-      codexReviewerProfile: codexProfiles.includes('gpt-02') ? 'gpt-02' : 'default',
+      codexLeadProfile: codexProfiles[0] || 'gpt-01',
+      codexReviewerProfile: codexProfiles[1] || codexProfiles[0] || 'gpt-02',
       codexSingleProfile: chosenSingle,
+      codexProfilesMap,
     });
     cfg = createDefaultConfig({
       preset: chosenPreset,
@@ -294,14 +354,7 @@ export async function runConfigure({
       workerModel: defaultWorkerModel,
       quotaPolicy: describePreset(basePreset)?.defaultQuotaPolicy || 'conservative',
     });
-    if (basePreset === 'recommended' || (basePreset === 'codex-opencode' && chosenSingle !== 'default')) {
-      for (const name of ['gpt-01', 'gpt-02']) {
-        const dir = expandHome(`~/.codex-accounts/${name}`);
-        if (fs.existsSync(dir) && !profiles.profiles[`codex:${name}`]) {
-          profiles.profiles[`codex:${name}`] = { codexHome: dir };
-        }
-      }
-    }
+    registerDiscoveredCodexProfiles(profiles, codexProfiles);
   }
 
   // Visual role-by-role customization loop (works for BOTH presets and custom!)

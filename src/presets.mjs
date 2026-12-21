@@ -10,7 +10,27 @@ export const PRESET_IDS = [
 
 export const ROLE_IDS = ['lead', 'strategist', 'supervisor', 'reviewer', 'worker'];
 
-export function buildPresetRoles(presetId, { workerModel = PREFERRED_FREE_MODEL, codexLeadProfile = 'gpt-01', codexReviewerProfile = 'gpt-02', codexSingleProfile = 'default' } = {}) {
+export function distributeCodexProfiles(profileNames = []) {
+  const list = [...new Set((profileNames || []).filter((x) => typeof x === 'string' && x.trim()))];
+  if (list.length === 0) {
+    return { lead: 'default', reviewer: 'default', strategist: 'default', supervisor: 'default' };
+  }
+  if (list.length === 1) {
+    return { lead: list[0], reviewer: list[0], strategist: list[0], supervisor: list[0] };
+  }
+  if (list.length === 2) {
+    // Keep Lead and Reviewer on separate accounts; pair lightweight Supervisor with Lead, Strategist with Reviewer.
+    return { lead: list[0], supervisor: list[0], reviewer: list[1], strategist: list[1] };
+  }
+  return {
+    lead: list[0],
+    reviewer: list[1],
+    strategist: list[2],
+    supervisor: list[3] || list[2],
+  };
+}
+
+export function buildPresetRoles(presetId, { workerModel = PREFERRED_FREE_MODEL, codexLeadProfile = 'gpt-01', codexReviewerProfile = 'gpt-02', codexSingleProfile = 'default', codexProfilesMap = null } = {}) {
   switch (presetId) {
     case 'recommended':
       return {
@@ -20,14 +40,21 @@ export function buildPresetRoles(presetId, { workerModel = PREFERRED_FREE_MODEL,
         reviewer: { provider: 'codex', profile: codexReviewerProfile, model: null, effort: 'high' },
         worker: { provider: 'opencode', profile: 'default', model: workerModel, effort: 'provider-default' },
       };
-    case 'codex-opencode':
+    case 'codex-opencode': {
+      const m = codexProfilesMap || {
+        lead: codexSingleProfile,
+        strategist: codexSingleProfile,
+        supervisor: codexSingleProfile,
+        reviewer: codexSingleProfile,
+      };
       return {
-        lead: { provider: 'codex', profile: codexSingleProfile, model: null, effort: 'high' },
-        strategist: { provider: 'codex', profile: codexSingleProfile, model: null, effort: 'medium' },
-        supervisor: { provider: 'codex', profile: codexSingleProfile, model: null, effort: 'low' },
-        reviewer: { provider: 'codex', profile: codexSingleProfile, model: null, effort: 'high' },
+        lead: { provider: 'codex', profile: m.lead, model: null, effort: 'high' },
+        strategist: { provider: 'codex', profile: m.strategist, model: null, effort: 'medium' },
+        supervisor: { provider: 'codex', profile: m.supervisor, model: null, effort: 'low' },
+        reviewer: { provider: 'codex', profile: m.reviewer, model: null, effort: 'high' },
         worker: { provider: 'opencode', profile: 'default', model: workerModel, effort: 'provider-default' },
       };
+    }
     case 'antigravity-opencode':
       return {
         lead: { provider: 'antigravity', profile: 'default', model: null, effort: 'high' },
