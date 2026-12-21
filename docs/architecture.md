@@ -1,0 +1,30 @@
+# Architecture
+
+PhaseHerd uses a deterministic local Node.js controller coordinating isolated AI coding agents through [Herdr](https://herdr.dev).
+
+## Workflow State Machine
+
+```text
+PROVISION
+  -> INTRO (Tech Lead records user-approved request.json, then goes idle)
+  -> ROADMAP (Strategist defines small, reviewable phases)
+  -> PLAN (Strategist chooses workerCount 1..6 and dependency DAG)
+  -> WORK (Controller dispatches workers in isolated Git worktrees, verifies provenance/scope, integrates via --no-ff)
+  -> REVIEW_PREP (Refresh code-memory index, detect duplicate candidates, slice large diffs)
+  -> REVIEW_SLICES (optional, when diff exceeds slice budget)
+  -> REVIEW (Independent Reviewer validates exact phaseBase..candidate SHA + duplicate dispositions)
+  -> PHASE_VERIFY (Optional user-configured phaseChecks, Git tag, SQLite VACUUM INTO checkpoint)
+  -> NEXT (loops to PLAN for next phase, or advances to FINAL_VERIFY)
+  -> FINAL_VERIFY (Runs user-configured verificationCommands without shell)
+  -> FINAL / BLOCKED (Tech Lead writes final-report.html from final.json)
+  -> COMPLETE
+```
+
+## Key Guarantees
+
+- **Lead Idle Guard**: Once `request.json` is persisted, the controller sends a soft interrupt (`esc`) if the Tech Lead remains `working` outside an explicit escalation, final report, or operator-authorized `lead-consult` window.
+- **Event-Driven Supervisor**: Invoked only when a primary job is idle without report, blocked past grace period, timed out, or returns invalid evidence. Decisions are capped (`RETRY`, `WAIT`, `ESCALATE`, `MANUAL`).
+- **Authoritative SQLite State**: `state.sqlite` runs with `journal_mode=WAL` and `synchronous=FULL`. `controller.json` and `manifest.json` are read-only projections.
+- **Intent-Before-Action**: Dispatch and merge intents are persisted atomically before executing side effects. Attempt-specific job/report paths prevent late responses from contaminating retries.
+- **Commit Provenance**: Every worker commit is checked for exact Git author, branch ancestry, clean worktree, allowed scope, and trailers (`Agent`, `Provider`, `Model`, `Reasoning-Effort`, `Phase`, `Task`, `Attempt`). Note: trailers record the *configured* model/effort, not cryptographic provider attestation.
+- **No Destructive Automation**: Never executes `git reset --hard`, force push, `git clean`, or automatic merge into the user's main branch.
