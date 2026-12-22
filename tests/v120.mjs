@@ -11,6 +11,7 @@ import { collectQuotaTargets, selectPoolAccount } from '../src/quota.mjs';
 import { switchAgentAccount } from '../src/reconcile.mjs';
 import { getProvider } from '../src/providers/index.mjs';
 import { getPreviewBranchInfo, promotePreviewToMain, syncPreviewBranch } from '../src/preview.mjs';
+import { captureSessionId } from '../src/herdr.mjs';
 import { buildAgentDetail, redactSecrets, sanitizeDashboardState } from '../src/dashboard.mjs';
 import { normalizePsArray, normalizeReportArrays } from '../src/engine.mjs';
 
@@ -94,6 +95,12 @@ try {
   assert.equal(swRes.switched, true);
   assert.equal(agentLead.profileId, 'gpt-02');
   assert.equal(agentLead.sessionId, undefined);
+  assert.ok(agentLead.retiredSessionIds.includes('ses-old-acct1'));
+  // Stale Herdr pane metadata must NOT re-inject retired cross-account sessionId!
+  assert.equal(captureSessionId(agentLead, { agent_session: { value: 'ses-old-acct1' } }), false);
+  assert.equal(agentLead.sessionId, undefined);
+  assert.equal(captureSessionId(agentLead, { agent_session: { value: 'ses-new-acct2' } }), true);
+  assert.equal(agentLead.sessionId, 'ses-new-acct2');
   assert.equal(agentLead.profileEnv.CODEX_HOME, path.resolve(profiles.profiles['codex:gpt-02'].codexHome));
   assert.equal(swState.accountSwitchHistory.length, 1);
   assert.ok(events.some((e) => e.ev === 'agent-account-rebalanced'));

@@ -2,6 +2,13 @@
 
 All notable changes to PhaseHerd are documented in this file.
 
+## [1.2.5] — 2026-12-22
+
+Fixes infinite restart loops when resuming a stale or cross-account `sessionId` (e.g. after switching accounts via `accountPools`).
+
+### Fixed
+- **Stale cross-account `sessionId` protection (`src/herdr.mjs`, `src/reconcile.mjs`)**: Tracks `retiredSessionIds` when switching accounts or after a failed session resume so Herdr's cached pane metadata can never re-inject an old account's session ID and cause `No saved session found with ID ...` loops. Automatically clears failing `sessionId` values and starts a fresh session on the next attempt.
+
 ## [1.2.4] — 2026-12-22
 
 Extends PowerShell 5.1 array-wrapper normalization to also unwrap single-element `[{ "value": [...], "Count": N }]` produced by `@($obj.tests)`.

@@ -150,11 +150,12 @@ export function listAgents() {
 
 export function captureSessionId(agentState, liveEntry) {
   const sid = extractSessionId(liveEntry);
-  if (sid && agentState && agentState.sessionId !== sid) {
-    agentState.sessionId = sid;
-    return true;
+  if (!sid || !agentState || agentState.sessionId === sid) return false;
+  if (Array.isArray(agentState.retiredSessionIds) && agentState.retiredSessionIds.includes(sid)) {
+    return false;
   }
-  return false;
+  agentState.sessionId = sid;
+  return true;
 }
 
 export function sendSoftInterrupt(agentName) {

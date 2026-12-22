@@ -34,7 +34,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.2.4",
+    [string]$Version = "1.2.5",
     [string]$Repo = "MohamadHoseinSabour/phaseHerd",
     [string]$ArchivePath = "",
     [string]$ChecksumsPath = "",

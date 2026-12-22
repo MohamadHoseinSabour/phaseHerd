@@ -497,6 +497,14 @@ export async function reconcileTeam(s, cfg, save, {
         });
         projection(s);
       } else {
+        // If resuming a persisted sessionId failed (e.g. deleted or belongs to another account profile),
+        // retire that stale sessionId so the next attempt starts cleanly instead of looping forever.
+        if (a.sessionId) {
+          a.retiredSessionIds = [...new Set([...(a.retiredSessionIds || []), a.sessionId])].slice(-10);
+          const staleSid = a.sessionId;
+          delete a.sessionId;
+          save('agent-stale-session-cleared', { agent: a.name, staleSessionId: staleSid });
+        }
         a.reconcileAttempts = (a.reconcileAttempts || 0) + 1;
         a.reconcileNextAt = Date.now() + BACKOFF_MS[Math.min(a.reconcileAttempts - 1, BACKOFF_MS.length - 1)];
         a.lastReconcileError = 'Agent did not register with Herdr before timeout (check trust/auth prompt)';
@@ -563,7 +571,11 @@ export async function switchAgentAccount(s, a, choice, adapter, save, {
   a.profileEnv = adapter.buildProfileEnv(choice.profile);
   const baseLabel = String(a.label || a.role).replace(/\s*\([^)]*\)\s*$/, '');
   a.label = `${baseLabel} (${adapter.displayName}${choice.profileId && choice.profileId !== 'default' ? `:${choice.profileId}` : ''})`;
-  // Provider session IDs belong to their original account; never resume cross-account.
+  // Provider session IDs belong to their original account; never resume cross-account
+  // or re-capture a stale sessionId still attached to the Herdr pane metadata.
+  if (prev.sessionId) {
+    a.retiredSessionIds = [...new Set([...(a.retiredSessionIds || []), prev.sessionId])].slice(-10);
+  }
   delete a.sessionId;
 
   s.accountSwitchHistory ??= [];
