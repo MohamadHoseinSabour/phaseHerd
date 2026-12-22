@@ -1,6 +1,6 @@
 {
   "name": "phaseherd",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Local-first, resilient, provider-agnostic multi-agent software development orchestrator built around Herdr.",
   "type": "module",
   "main": "./src/cli.mjs",
@@ -32,7 +32,7 @@
     "test:guard": "node ./tests/guard.mjs",
     "test:dashboard": "node ./tests/dashboard.mjs",
     "test:lifecycle": "node ./tests/lifecycle.mjs",
-    "test:recovery": "node ./tests/recovery.mjs && node --experimental-test-module-mocks --test ./tests/recovery-engine.mjs",
+    "test:recovery": "node ./tests/recovery.mjs && node --experimental-test-module-mocks --test ./tests/recovery-engine.mjs && node ./tests/reopen.mjs && node --experimental-test-module-mocks --test ./tests/reopen-engine.mjs",
     "package": "node ./scripts/package-release.mjs",
     "security-scan": "node ./scripts/security-scan.mjs"
   },

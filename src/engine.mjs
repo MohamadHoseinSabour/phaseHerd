@@ -14,8 +14,10 @@ import {
   canRequestScopeReplan,
   canUseWorkerBase,
   detectScopeConflict,
+  effectiveMaxReviewRounds,
   installRecoveryPlan,
   prepareWorkerBase,
+  reopenPhaseTransactional,
   requestScopeReplan,
   sameWorktree,
   snapshotUnfinished,
@@ -720,6 +722,12 @@ export async function engine(store, s, cfg, opts = {}) {
           if (requestScopeReplan(s, cfg, c.target, 'operator')) {
             save('scope-replan-requested', { target: c.target, source: 'operator' });
           }
+        } else if (c.action === 'reopen-phase') {
+          must(!s.agents.some((a) => lookup(a, ls)?.agent_status === 'working'), 'Wait for active agents to stop before reopening a phase');
+          const res = reopenPhaseTransactional(store, s, cfg, c.target, { source: 'operator', verifyGit: true });
+          projection(s);
+          result = `Reopened ${res.phase} r${res.previousRevision}->r${res.newRevision} (${res.stage}, max=${res.effectiveMaxReviewRounds})`;
+          console.log(`REOPENED: ${result}`);
         } else if (c.action === 'escalate-task') {
           const j = s.jobs[c.target];
           must(j && j.kind === 'worker' && ['intent', 'sent', 'pending'].includes(j.status), 'Only an unaccepted worker job can be escalated');
@@ -1154,7 +1162,8 @@ export async function engine(store, s, cfg, opts = {}) {
           'plan',
           role('strategist'),
           s.candidate,
-          `Plan only phase ${JSON.stringify(p)}. Choose workerCount optimally (1..${cfg.maxWorkers}) and a dependency DAG. Use exact repo-relative scopes. Split tasks into small independently committable changes; declare dependencies for overlapping scopes. Include all affected production files, integration points, and caller tests in declared scopes. For parallel UI or feature slices, explicitly assign a task to wire every component, route, stylesheet, and script into the real application before final smoke validation. Tests-only scopes must not be assigned integration edits. Profiles: ${JSON.stringify(cfg.workerProfiles.map((x) => ({ id: x.id, model: x.model, effort: x.variant || x.effort || 'provider-default' })))}. Review prior findings in controller state. Reuse existing symbols via code memory. No implementation or direct dispatch.`
+          `Plan only phase ${JSON.stringify(p)}. Choose workerCount optimally (1..${cfg.maxWorkers}) and a dependency DAG. Use exact repo-relative scopes. Split tasks into small independently committable changes; declare dependencies for overlapping scopes. Include all affected production files, integration points, and caller tests in declared scopes. For parallel UI or feature slices, explicitly assign a task to wire every component, route, stylesheet, and script into the real application before final smoke validation. Tests-only scopes must not be assigned integration edits. Profiles: ${JSON.stringify(cfg.workerProfiles.map((x) => ({ id: x.id, model: x.model, effort: x.variant || x.effort || 'provider-default' })))}. Review prior findings in controller state. Reuse existing symbols via code memory. No implementation or direct dispatch.`,
+          s.findings?.length ? { findings: s.findings } : {}
         );
         const r = await progress(j, ls, (rep) => {
           must(rep.status === 'DONE' && candidate() === j.inputSha, 'Plan changed candidate');
@@ -1356,9 +1365,20 @@ export async function engine(store, s, cfg, opts = {}) {
           }
           if (r.status === 'CHANGES_REQUIRED') {
             s.reviewHistory.push({ phase: phase().id, revision: s.revision, sha: s.candidate, report: r, slice: s.sliceIndex + 1 });
-            if (s.revision >= cfg.maxReviewRounds) {
-              move('BLOCKED');
-              note('Slice review round limit reached');
+            const maxRounds = effectiveMaxReviewRounds(s, cfg);
+            if (s.revision >= maxRounds) {
+              s.findings = r.findings;
+              s.reviewLimit = {
+                phase: phase().id,
+                revision: s.revision,
+                maxReviewRounds: maxRounds,
+                sha: s.candidate,
+                fromStage: 'REVIEW_SLICES',
+                slice: s.sliceIndex + 1,
+                at: Date.now(),
+              };
+              move('REVIEW_LIMIT');
+              note(`Slice review round limit reached (${s.revision}/${maxRounds}) for phase ${phase().id}. Run 'phaseherd recover reopen-phase ${phase().id}' to authorize another review round and continue.`);
             } else {
               s.findings = r.findings;
               s.revision++;
@@ -1411,27 +1431,63 @@ export async function engine(store, s, cfg, opts = {}) {
           if (r.status === 'APPROVED') {
             s.currentReview = { jobId: j.id, sha: s.candidate, reviewer: role('reviewer').name };
             move('PHASE_VERIFY');
-          } else if (s.revision >= cfg.maxReviewRounds) {
-            move('BLOCKED');
-            note('Review round limit reached; next phase blocked');
           } else {
-            s.findings = r.findings;
-            s.revision++;
-            const fastPlan = cfg.fastFixEnabled !== false ? buildFastFixPlan(r.findings, cfg, s.revision) : null;
-            if (fastPlan) {
-              s.batch = {
-                workerCount: fastPlan.workerCount,
-                tasks: fastPlan.tasks.map((t) => ({ ...t, jobId: `${prefix()}-task-${t.id}`, integrated: false })),
+            const maxRounds = effectiveMaxReviewRounds(s, cfg);
+            if (s.revision >= maxRounds) {
+              s.findings = r.findings;
+              s.reviewLimit = {
+                phase: phase().id,
+                revision: s.revision,
+                maxReviewRounds: maxRounds,
+                sha: s.candidate,
+                fromStage: 'REVIEW',
+                at: Date.now(),
               };
-              save('review-fast-fix', { phase: phase().id, revision: s.revision, scope: fastPlan.tasks[0].scope });
-              move('WORK');
+              move('REVIEW_LIMIT');
+              note(`Review round limit reached (${s.revision}/${maxRounds}) for phase ${phase().id}. Run 'phaseherd recover reopen-phase ${phase().id}' to authorize another review round and continue.`);
             } else {
-              move('PLAN');
+              s.findings = r.findings;
+              s.revision++;
+              const fastPlan = cfg.fastFixEnabled !== false ? buildFastFixPlan(r.findings, cfg, s.revision) : null;
+              if (fastPlan) {
+                s.batch = {
+                  workerCount: fastPlan.workerCount,
+                  tasks: fastPlan.tasks.map((t) => ({ ...t, jobId: `${prefix()}-task-${t.id}`, integrated: false })),
+                };
+                save('review-fast-fix', { phase: phase().id, revision: s.revision, scope: fastPlan.tasks[0].scope });
+                move('WORK');
+              } else {
+                move('PLAN');
+              }
             }
           }
         } else {
           await supervise(ls);
         }
+      } else if (s.stage === 'REVIEW_LIMIT') {
+        const p = phase();
+        const maxRounds = effectiveMaxReviewRounds(s, cfg);
+        if (p && s.revision < maxRounds && Array.isArray(s.findings) && s.findings.length > 0 && candidate() === s.candidate) {
+          const prevRev = s.revision;
+          s.revision++;
+          delete s.reviewLimit;
+          delete s.currentReview;
+          const fastPlan = cfg.fastFixEnabled !== false ? buildFastFixPlan(s.findings, cfg, s.revision) : null;
+          if (fastPlan) {
+            s.batch = {
+              workerCount: fastPlan.workerCount,
+              tasks: fastPlan.tasks.map((t) => ({ ...t, jobId: `${prefix()}-task-${t.id}`, integrated: false })),
+            };
+            save('review-round-authorized', { phase: p.id, fromRevision: prevRev, revision: s.revision, maxReviewRounds: maxRounds, fastFix: true });
+            move('WORK');
+          } else {
+            delete s.batch;
+            save('review-round-authorized', { phase: p.id, fromRevision: prevRev, revision: s.revision, maxReviewRounds: maxRounds, fastFix: false });
+            move('PLAN');
+          }
+          continue;
+        }
+        note(`Review round limit reached (${s.revision}/${maxRounds}) for phase ${p?.id || 'current'}. Run 'phaseherd recover reopen-phase ${p?.id || '<phase-id>'}' (or raise maxReviewRounds) to authorize another review round.`);
       } else if (s.stage === 'PHASE_VERIFY') {
         checkHead();
         must(s.currentReview.sha === s.candidate, 'Review SHA mismatch');
@@ -1522,8 +1578,14 @@ export async function engine(store, s, cfg, opts = {}) {
         const langNote = reportLang === 'fa'
           ? 'Save a UTF-8 HTML file with lang="fa" dir="rtl" as final-report.html inside stateDir.'
           : 'Save a UTF-8 HTML file with lang="en" dir="ltr" as final-report.html inside stateDir.';
+        let finalJobId = s.finalHistory?.length ? `final-r${s.finalHistory.length + 1}` : 'final';
+        let finalSuffix = s.finalHistory?.length || 1;
+        while (s.jobs[finalJobId]?.status === 'superseded') {
+          finalSuffix++;
+          finalJobId = `final-r${finalSuffix}`;
+        }
         const j = createJob(
-          'final',
+          finalJobId,
           'final',
           role('lead'),
           s.candidate,

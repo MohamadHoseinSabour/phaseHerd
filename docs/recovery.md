@@ -79,6 +79,29 @@ When `leadDirectConsult` is enabled (default `true`), a verified focused Tech Le
 
 > **Downgrade warning**: After a run enters `RECOVERY_PLAN` or records replan history, `v1.0.0` does not understand the `RECOVERY_PLAN` stage. Do not downgrade an active replanned run back to `v1.0.0`.
 
+## Reopening a Review-Limit or `COMPLETE / NOT APPROVED` Run (`v1.0.2`)
+
+When a phase reaches `maxReviewRounds`:
+- Starting in `v1.0.2`, the controller transitions to a recoverable `REVIEW_LIMIT` stage instead of irreversibly finalizing as `COMPLETE / NOT APPROVED`.
+- For existing runs created by `v1.0.0`/`v1.0.1` that already transitioned to `COMPLETE` with verdict `NOT APPROVED`, use:
+
+```powershell
+phaseherd recover reopen-phase <phase-id>
+```
+
+What happens:
+1. Validates the run is `COMPLETE` (`NOT APPROVED`), `BLOCKED`, or `REVIEW_LIMIT`, with no pending merge intent, matching current unapproved phase, clean candidate worktree at `s.candidate`, valid `phaseBase` ancestry, and latest `CHANGES_REQUIRED` review findings matching `s.candidate`.
+2. Creates and `PRAGMA quick_check`-verifies a SQLite backup (`checkpoints/before-reopen-<phase>-r<rev>-seq<seq>.sqlite`) before mutating state.
+3. Archives previous `final.json` and `final-report.html` into `<stateDir>/archive/<archiveId>/`, preserves original per-attempt report files under `reports/`, supersedes prior `final` jobs under `final-superseded-<n>`, and uses fresh job IDs (`final-r2`, `final-r3`, …) on future finalization.
+4. Advances `revision` by 1, records the operator-authorized extra review round in `reviewRoundExtensions[phase]` (leaving other phases unchanged), recovers the latest reviewer findings, and resumes from the exact current integration candidate (never `baseline`).
+5. Routes to `WORK` (Fast Fix) when findings are structured with `scopeComplete: true` and valid non-protected scopes, or to `PLAN` otherwise, followed by a fresh independent review. Quota protections remain fully enforced.
+
+After reopening a stopped run, continue with:
+
+```powershell
+phaseherd resume
+```
+
 ## UTF-8 & Terminal Rendering Notes
 
 PhaseHerd performs all JSON, SQLite, job/report, and CLI serialization in UTF-8 (and strips UTF-8 BOM on input). On Windows PowerShell 5.1, piped native stdout uses `[Console]::OutputEncoding`, which defaults to the OEM code page; run `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` in PowerShell if Persian characters appear garbled. Persian BiDi shaping inside Herdr grid panes depends on Herdr itself (`ui.pane_transforms = ["bidi"]`, not supported in Herdr 0.9.5). Use `phaseherd dashboard` (`"reportLanguage": "fa"`) and `final-report.html` for properly shaped RTL Persian output.

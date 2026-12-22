@@ -4,7 +4,7 @@ import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { PACKAGE_ROOT, acquireRunLocks, atomicWrite, git, gitSoft, head, must, normalizePathCmp, packageVersion, readJson, win } from './core.mjs';
+import { PACKAGE_ROOT, acquireLock, acquireRunLocks, atomicWrite, git, gitSoft, head, must, normalizePathCmp, packageVersion, readJson, win } from './core.mjs';
 import { detectSuggestedChecks } from './detect-checks.mjs';
 import { formatRoleTable } from './ui.mjs';
 import {
@@ -30,7 +30,7 @@ import { initialAgents, projection } from './provision.mjs';
 import { engine } from './engine.mjs';
 import { runConfigure } from './configure.mjs';
 import { dashboard } from './dashboard.mjs';
-import { classifyBlocker, summarizeRunStatus } from './recovery.mjs';
+import { classifyBlocker, reopenPhaseTransactional, summarizeRunStatus } from './recovery.mjs';
 
 export function openCurrentStore(projectDir) {
   const pointer = currentPointerPath(projectDir);
@@ -234,6 +234,13 @@ export async function startWorkflow({ projectDir = process.cwd(), checkOnly = fa
       });
       wd.on('error', () => console.log('Watchdog launch failed; controller heartbeat guard unavailable.'));
       wd.unref();
+    } else if (s.final?.verdict === 'NOT APPROVED') {
+      const curPhase = s.roadmap?.[s.phaseIndex]?.id;
+      if (curPhase) {
+        console.log(`Run '${s.runId}' ended COMPLETE with verdict NOT APPROVED during phase '${curPhase}' (revision ${s.revision ?? '?'}).`);
+        console.log(`To preserve all completed work and authorize another review round without creating a new run, run:`);
+        console.log(`  phaseherd recover reopen-phase ${curPhase}`);
+      }
     }
     await engine(db, s, cfg, { profiles });
   } finally {
@@ -251,10 +258,22 @@ export function showStatus({ projectDir = process.cwd() } = {}) {
       stage: s.stage,
       status: summarizeRunStatus(s),
       phase: s.roadmap?.[s.phaseIndex] || null,
+      revision: s.revision ?? null,
+      candidate: s.candidate || null,
       approved: s.phases,
       paused: s.paused,
       manualPause: s.manualPause,
       leadAttention: s.leadAttention || null,
+      reviewLimit: s.reviewLimit || null,
+      reviewRoundExtensions: s.reviewRoundExtensions || {},
+      reopenHistory: s.reopenHistory || [],
+      finalHistory: (s.finalHistory || []).map((h) => ({
+        archivedAt: h.archivedAt,
+        verdict: h.verdict,
+        candidate: h.candidate,
+        archiveDir: h.archiveDir,
+        archivedJobKey: h.archivedJobKey,
+      })),
       replan: s.replanRequest || s.replan || null,
       scopeReplans: (s.replanHistory || []).map((h) => ({ phase: h.phase, number: h.number, target: h.target, source: h.source, planJob: h.planJob })),
       quota: s.quota,
@@ -286,6 +305,52 @@ export function enqueueControl({ projectDir = process.cwd(), action, target = nu
     return id;
   } finally {
     db.close();
+  }
+}
+
+export function reopenPhaseCommand({ projectDir = process.cwd(), phase } = {}) {
+  const cfg = loadProjectConfig(projectDir);
+  const pointer = currentPointerPath(projectDir);
+  must(fs.existsSync(pointer), `No PhaseHerd run found for ${projectDir}. Run: phaseherd start`);
+  const p = readJson(pointer);
+  must(normalizePathCmp(p.project) === normalizePathCmp(projectDir), 'Run pointer project path mismatch');
+
+  let releaseLock = null;
+  let liveController = false;
+  try {
+    releaseLock = acquireLock(p.stateDir, 'controller.lock', { scope: 'project', project: projectDir });
+  } catch (e) {
+    if (/Controller already running/i.test(e.message)) {
+      liveController = true;
+    } else {
+      throw e;
+    }
+  }
+
+  const db = new Store(p.stateDir);
+  try {
+    if (liveController) {
+      const id = db.enqueue('reopen-phase', phase);
+      console.log(`Active controller detected; queued 'reopen-phase' for '${phase}': ${id}`);
+      return { queued: true, commandId: id, phase };
+    }
+    const s = db.load();
+    must(s?.version === 3 || s?.version === 4, `Unsupported run state version: ${s?.version}`);
+    const res = reopenPhaseTransactional(db, s, cfg, phase, { source: 'operator', verifyGit: true });
+    projection(s);
+    console.log(`Reopened run '${s.runId}' at phase '${res.phase}' (r${res.previousRevision} -> r${res.newRevision}, effective maxReviewRounds=${res.effectiveMaxReviewRounds}).`);
+    console.log(`  Next stage: ${res.stage}${res.fastFix ? ' (Fast Fix)' : ' (Strategist PLAN)'}`);
+    console.log(`  Candidate preserved: ${res.candidate}`);
+    console.log(`  Phase base preserved: ${res.phaseBase}`);
+    console.log(`  Recovered findings: ${res.findingsCount}`);
+    console.log(`  SQLite backup: ${res.backupPath}`);
+    if (res.archiveDir) console.log(`  Archived final artifacts: ${res.archiveDir}`);
+    if (res.archivedJobKey) console.log(`  Archived final job: ${res.archivedJobKey}`);
+    console.log(`\nNext step:\n  phaseherd resume`);
+    return res;
+  } finally {
+    db.close();
+    releaseLock?.();
   }
 }
 

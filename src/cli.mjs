@@ -6,6 +6,7 @@ import {
   enqueueControl,
   initProject,
   planUpgrade,
+  reopenPhaseCommand,
   runDashboard,
   runUninstall,
   showStatus,
@@ -14,8 +15,8 @@ import {
 import { providerCapabilitiesSummary } from './providers/index.mjs';
 
 const VALUE_FLAGS = ['preset', 'config', 'export', 'import', 'import-v3', 'project', 'target'];
-const RECOVER_ACTIONS = ['retry', 'rebind', 'verify-retry', 'lead-consult', 'escalate-task', 'replan-task'];
-const TARGET_REQUIRED_ACTIONS = ['retry', 'rebind', 'verify-retry', 'escalate-task', 'replan-task'];
+const RECOVER_ACTIONS = ['retry', 'rebind', 'verify-retry', 'lead-consult', 'escalate-task', 'replan-task', 'reopen-phase'];
+const TARGET_REQUIRED_ACTIONS = ['retry', 'rebind', 'verify-retry', 'escalate-task', 'replan-task', 'reopen-phase'];
 
 function parseFlags(args) {
   const flags = {};
@@ -66,7 +67,7 @@ Commands:
   pause                     Queue a soft pause request for the active controller
   resume                    Clear pause flag and resume the controller
   retry <job-id>            Queue targeted retry for an idle, unaccepted job
-  recover <action> <target> Queue recovery: retry | rebind | verify-retry | lead-consult | escalate-task | replan-task
+  recover <action> <target> Recovery: retry | rebind | verify-retry | lead-consult | escalate-task | replan-task | reopen-phase
   dashboard                 Launch the localhost-only management dashboard
   update                    Show safe upgrade plan preserving config, DB, worktrees, checkpoints
   uninstall                 Safely remove PhaseHerd metadata (never touches source code)
@@ -191,6 +192,10 @@ export async function main(argv = process.argv.slice(2)) {
       }
       if (TARGET_REQUIRED_ACTIONS.includes(action) && (!target || !target.trim())) {
         throw Error(`Recovery action '${action}' requires a target ID. Usage: phaseherd recover ${action} <target>`);
+      }
+      if (action === 'reopen-phase') {
+        reopenPhaseCommand({ projectDir, phase: target.trim() });
+        return;
       }
       enqueueControl({ projectDir, action, target: target ? target.trim() : null });
       return;

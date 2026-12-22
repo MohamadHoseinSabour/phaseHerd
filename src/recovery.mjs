@@ -1,7 +1,370 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { clean, git, head, must, normalizePathCmp } from './core.mjs';
-import { overlap, phasePlan } from './plan.mjs';
+import { buildFastFixPlan, overlap, phasePlan, shaOK } from './plan.mjs';
 
-export const recoveryLimit = (cfg) => cfg.maxScopeReplansPerPhase ?? 2;
+export function effectiveMaxReviewRounds(s, cfg, phase = phaseId(s)) {
+  const base = Number.isInteger(cfg?.maxReviewRounds) ? cfg.maxReviewRounds : 3;
+  const extra = phase ? Math.max(0, Number(s?.reviewRoundExtensions?.[phase]) || 0) : 0;
+  return base + extra;
+}
+
+export function findLatestReviewRejection(s, targetPhase) {
+  const history = Array.isArray(s?.reviewHistory) ? s.reviewHistory : [];
+  for (let i = history.length - 1; i >= 0; i--) {
+    const entry = history[i];
+    if (
+      entry &&
+      entry.phase === targetPhase &&
+      entry.report?.status === 'CHANGES_REQUIRED' &&
+      Array.isArray(entry.report?.findings) &&
+      entry.report.findings.length > 0
+    ) {
+      const jobId =
+        entry.report.jobId ||
+        (entry.slice
+          ? `p-${targetPhase}-r${entry.revision}-slice-${entry.slice}`
+          : `p-${targetPhase}-r${entry.revision}-review`);
+      return { entry, index: i, jobId };
+    }
+  }
+  return null;
+}
+
+export function validateReopenPhase(s, cfg, targetPhase, { verifyGit = true } = {}) {
+  must(s && typeof s === 'object', 'Missing run state');
+  must(typeof targetPhase === 'string' && targetPhase.trim().length > 0, 'Target phase ID is required');
+  const phase = targetPhase.trim();
+
+  must(
+    !(s.stage === 'COMPLETE' && s.final?.verdict === 'APPROVED'),
+    'Cannot reopen an APPROVED completed run'
+  );
+  const allowedStages = ['COMPLETE', 'BLOCKED', 'REVIEW_LIMIT'];
+  must(
+    allowedStages.includes(s.stage),
+    `Cannot reopen phase from stage '${s.stage}'. Allowed stages: COMPLETE (NOT APPROVED), BLOCKED, REVIEW_LIMIT.`
+  );
+  if (s.stage === 'COMPLETE') {
+    must(
+      s.final?.verdict === 'NOT APPROVED',
+      `Only a COMPLETE run with verdict 'NOT APPROVED' can be reopened (found '${s.final?.verdict || 'unknown'}')`
+    );
+  }
+  must(!s.mergeIntent, 'Pending merge intent exists; resolve it before reopening');
+
+  const curPhase = s.roadmap?.[s.phaseIndex];
+  must(
+    curPhase && curPhase.id === phase,
+    `Requested phase '${phase}' does not match current phase '${curPhase?.id || 'none'}'`
+  );
+  must(
+    !(s.phases || []).some((p) => p.id === phase),
+    `Phase '${phase}' is already approved and preserved; refusing to reopen`
+  );
+  must(Number.isInteger(s.revision) && s.revision >= 1, `Invalid current revision: ${s.revision}`);
+  must(shaOK(s.candidate), `Invalid integration candidate SHA: ${s.candidate}`);
+  must(shaOK(s.phaseBase), `Invalid phase base SHA: ${s.phaseBase}`);
+
+  if (s.stage === 'COMPLETE' && s.final?.candidate) {
+    must(
+      s.final.candidate === s.candidate,
+      `Final report candidate (${s.final.candidate.slice(0, 12)}) does not match state candidate (${s.candidate.slice(0, 12)})`
+    );
+  }
+
+  if (verifyGit) {
+    must(s.candidatePath && fs.existsSync(s.candidatePath), `Candidate worktree missing: ${s.candidatePath}`);
+    must(
+      git(s.candidatePath, 'branch', '--show-current') === s.candidateBranch,
+      `Candidate worktree branch mismatch (expected ${s.candidateBranch})`
+    );
+    must(clean(s.candidatePath), 'Candidate worktree is dirty; preserve and inspect before reopening');
+    const actualHead = head(s.candidatePath);
+    must(
+      actualHead === s.candidate,
+      `Candidate worktree HEAD (${actualHead.slice(0, 12)}) does not match state candidate (${s.candidate.slice(0, 12)})`
+    );
+    try {
+      git(s.candidatePath, 'merge-base', '--is-ancestor', s.phaseBase, s.candidate);
+    } catch {
+      throw Error(`Phase base (${s.phaseBase.slice(0, 12)}) is not an ancestor of candidate (${s.candidate.slice(0, 12)})`);
+    }
+  }
+
+  const found = findLatestReviewRejection(s, phase);
+  must(found, `No CHANGES_REQUIRED review findings found for phase '${phase}'`);
+  must(
+    found.entry.sha === s.candidate,
+    `Latest review SHA (${String(found.entry.sha || '').slice(0, 12)}) does not match current integration candidate (${s.candidate.slice(0, 12)})`
+  );
+
+  const findings = structuredClone(found.entry.report.findings);
+  const previousRevision = s.revision;
+  const nextRevision = previousRevision + 1;
+  const baseMax = Number.isInteger(cfg?.maxReviewRounds) ? cfg.maxReviewRounds : 3;
+  const currentExtra = Math.max(0, Number(s.reviewRoundExtensions?.[phase]) || 0);
+  const nextExtra = Math.max(currentExtra, nextRevision - baseMax);
+  const effectiveMax = baseMax + nextExtra;
+  const fastPlan = cfg?.fastFixEnabled !== false ? buildFastFixPlan(findings, cfg, nextRevision) : null;
+  const nextStage = fastPlan ? 'WORK' : 'PLAN';
+
+  return {
+    phase,
+    curPhase,
+    latestReview: found.entry,
+    latestReviewJobId: found.jobId,
+    findings,
+    previousStage: s.stage,
+    previousVerdict: s.final?.verdict || null,
+    previousRevision,
+    nextRevision,
+    nextExtra,
+    effectiveMax,
+    fastPlan,
+    nextStage,
+  };
+}
+
+function uniqueBackupLabel(stateDir, baseLabel) {
+  const ckptDir = path.join(stateDir, 'checkpoints');
+  let label = baseLabel;
+  let n = 1;
+  while (fs.existsSync(path.join(ckptDir, `${label}.sqlite`))) {
+    n++;
+    label = `${baseLabel}-${n}`;
+  }
+  return label;
+}
+
+function verifySqliteQuickCheck(filePath) {
+  must(fs.existsSync(filePath), `Backup file missing: ${filePath}`);
+  let checkDb;
+  try {
+    checkDb = new DatabaseSync(filePath, { readOnly: true });
+    const q = checkDb.prepare('PRAGMA quick_check').get();
+    must(Object.values(q)[0] === 'ok', `SQLite backup integrity check failed: ${filePath}`);
+  } finally {
+    checkDb?.close();
+  }
+}
+
+function uniqueArchiveDir(stateDir, baseId) {
+  let id = baseId;
+  let n = 1;
+  while (fs.existsSync(path.join(stateDir, 'archive', id))) {
+    n++;
+    id = `${baseId}-${n}`;
+  }
+  return { id, dir: path.join(stateDir, 'archive', id) };
+}
+
+function findActiveFinalJobKeys(s) {
+  const keys = [];
+  for (const [k, j] of Object.entries(s.jobs || {})) {
+    if (j && j.kind === 'final' && j.status !== 'superseded') {
+      keys.push(k);
+    }
+  }
+  return keys;
+}
+
+function uniqueSupersededFinalKey(s, base = 'final-superseded') {
+  let n = 1;
+  while (s.jobs?.[`${base}-${n}`]) n++;
+  return `${base}-${n}`;
+}
+
+function moveFileWithRollback(src, dest, rollbackPairs) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  try {
+    fs.renameSync(src, dest);
+  } catch (e) {
+    if (e.code !== 'EXDEV') throw e;
+    fs.copyFileSync(src, dest);
+    const sStat = fs.statSync(src);
+    const dStat = fs.statSync(dest);
+    must(sStat.size === dStat.size, `Archive copy size mismatch for ${src}`);
+    fs.unlinkSync(src);
+  }
+  rollbackPairs.push({ from: src, to: dest });
+}
+
+function listFinalArtifactNames(stateDir) {
+  const out = [];
+  const reportsDir = path.join(stateDir, 'reports');
+  if (fs.existsSync(reportsDir)) {
+    for (const name of fs.readdirSync(reportsDir)) {
+      if (/^final(-r\d+)?-a\d+\.json$/i.test(name)) out.push(`reports/${name}`);
+    }
+  }
+  return out;
+}
+
+// Transactionally reopen an unsuccessful COMPLETE (NOT APPROVED), BLOCKED, or REVIEW_LIMIT
+// run at its current phase without discarding approved phases, commits, worktrees, or reports.
+export function reopenPhaseTransactional(store, s, cfg, targetPhase, { source = 'operator', verifyGit = true } = {}) {
+  const plan = validateReopenPhase(s, cfg, targetPhase, { verifyGit });
+  const backupLabel = uniqueBackupLabel(
+    s.stateDir,
+    `before-reopen-${plan.phase}-r${plan.previousRevision}-seq${s.seq || 0}`
+  );
+  const backupPath = store.backup(backupLabel);
+  verifySqliteQuickCheck(backupPath);
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const { id: archiveId, dir: archiveDir } = uniqueArchiveDir(
+    s.stateDir,
+    `reopen-${plan.phase}-r${plan.previousRevision}-${stamp}`
+  );
+
+  const rollbackPairs = [];
+  const movedFiles = [];
+  const finalJobKeys = findActiveFinalJobKeys(s);
+  const hasFinalEvidence =
+    Boolean(s.final) ||
+    finalJobKeys.length > 0 ||
+    fs.existsSync(path.join(s.stateDir, 'final.json')) ||
+    fs.existsSync(path.join(s.stateDir, 'final-report.html'));
+  const previousStateSnapshot = structuredClone(s);
+
+  try {
+    if (hasFinalEvidence) {
+      for (const name of ['final.json', 'final-report.html']) {
+        const src = path.join(s.stateDir, name);
+        if (fs.existsSync(src)) {
+          moveFileWithRollback(src, path.join(archiveDir, name), rollbackPairs);
+          movedFiles.push(name);
+        }
+      }
+    }
+
+    const archivedJobKeys = [];
+    if (finalJobKeys.length > 0) {
+      for (const key of finalJobKeys) {
+        const oldJob = s.jobs[key];
+        const archivedKey = uniqueSupersededFinalKey(s);
+        oldJob.originalId = oldJob.originalId || key;
+        oldJob.status = 'superseded';
+        oldJob.supersededBy = archiveId;
+        oldJob.supersededAt = Date.now();
+        s.jobs[archivedKey] = oldJob;
+        delete s.jobs[key];
+        archivedJobKeys.push(archivedKey);
+      }
+    }
+
+    const preservedFinal = hasFinalEvidence
+      ? {
+          archivedAt: new Date().toISOString(),
+          archiveId,
+          archiveDir: movedFiles.length ? archiveDir : null,
+          reason: `reopen-phase:${plan.phase}`,
+          previousStage: plan.previousStage,
+          verdict: s.final?.verdict || null,
+          candidate: s.final?.candidate || s.candidate,
+          archivedJobKey: archivedJobKeys[0] || null,
+          archivedJobKeys,
+          movedFiles,
+          preservedReports: listFinalArtifactNames(s.stateDir),
+          final: s.final || null,
+        }
+      : null;
+
+    if (preservedFinal) {
+      s.finalHistory ??= [];
+      s.finalHistory.push(preservedFinal);
+    }
+    delete s.final;
+
+    s.revision = plan.nextRevision;
+    s.reviewRoundExtensions ??= {};
+    s.reviewRoundExtensions[plan.phase] = plan.nextExtra;
+    s.findings = plan.findings;
+    delete s.currentReview;
+    delete s.reviewLimit;
+    delete s.replan;
+    delete s.replanRequest;
+    s.paused = null;
+    s.manualPause = false;
+
+    if (plan.fastPlan) {
+      const prefix = `p-${plan.phase}-r${s.revision}`;
+      s.batch = {
+        workerCount: plan.fastPlan.workerCount,
+        tasks: plan.fastPlan.tasks.map((t) => ({
+          ...t,
+          jobId: `${prefix}-task-${t.id}`,
+          integrated: false,
+        })),
+      };
+    } else {
+      delete s.batch;
+    }
+
+    s.stage = plan.nextStage;
+    const reopenEntry = {
+      number: (s.reopenHistory?.length || 0) + 1,
+      at: new Date().toISOString(),
+      phase: plan.phase,
+      previousStage: plan.previousStage,
+      previousVerdict: plan.previousVerdict,
+      previousRevision: plan.previousRevision,
+      newRevision: s.revision,
+      effectiveMaxReviewRounds: plan.effectiveMax,
+      candidate: s.candidate,
+      phaseBase: s.phaseBase,
+      sourceReviewJob: plan.latestReviewJobId,
+      sourceReviewSha: plan.latestReview.sha,
+      findingsCount: plan.findings.length,
+      stage: s.stage,
+      fastFix: Boolean(plan.fastPlan),
+      backupPath,
+      archiveDir: movedFiles.length ? archiveDir : null,
+      archivedJobKey: archivedJobKeys[0] || null,
+      source,
+    };
+    s.reopenHistory ??= [];
+    s.reopenHistory.push(reopenEntry);
+
+    store.save(s, 'phase-reopened', {
+      phase: plan.phase,
+      previousStage: plan.previousStage,
+      previousRevision: plan.previousRevision,
+      newRevision: s.revision,
+      effectiveMaxReviewRounds: plan.effectiveMax,
+      candidate: s.candidate,
+      stage: s.stage,
+      fastFix: Boolean(plan.fastPlan),
+      backupPath,
+      archivedJobKey: archivedJobKeys[0] || null,
+    });
+
+    return reopenEntry;
+  } catch (err) {
+    // Restore in-memory state and roll back moved files if persistence fails.
+    for (const pair of rollbackPairs.reverse()) {
+      try {
+        if (fs.existsSync(pair.to) && !fs.existsSync(pair.from)) {
+          fs.renameSync(pair.to, pair.from);
+        }
+      } catch {}
+    }
+    try {
+      if (movedFiles.length && fs.existsSync(archiveDir) && fs.readdirSync(archiveDir).length === 0) {
+        fs.rmdirSync(archiveDir);
+      }
+    } catch {}
+    for (const key of Object.keys(s)) delete s[key];
+    Object.assign(s, previousStateSnapshot);
+    throw err;
+  }
+}
+
+export function recoveryLimit(cfg) {
+  return cfg.maxScopeReplansPerPhase ?? 2;
+}
 const phaseId = (s) => s.roadmap?.[s.phaseIndex]?.id;
 const sameTree = (a, b) => a?.cwd && b?.cwd && normalizePathCmp(a.cwd) === normalizePathCmp(b.cwd);
 export const sameWorktree = sameTree;
@@ -99,7 +462,23 @@ export function summarizeRunStatus(s) {
   };
 
   if (s.stage === 'COMPLETE') {
+    if (s.final?.verdict === 'NOT APPROVED') {
+      return {
+        code: 'complete_not_approved',
+        label: 'Completed (NOT APPROVED — recoverable)',
+        reason: `NOT APPROVED at ${phaseId(s) || 'current phase'} r${s.revision ?? '?'}; run recover reopen-phase ${phaseId(s) || '<phase>'}`,
+        ...common,
+      };
+    }
     return { code: 'complete', label: 'Completed', reason: s.final?.verdict || 'COMPLETE', ...common };
+  }
+  if (s.stage === 'REVIEW_LIMIT') {
+    return {
+      code: 'waiting_authorization',
+      label: 'Waiting for review-round authorization',
+      reason: paused || `Review round limit reached for ${phaseId(s) || 'current phase'} (${s.revision ?? '?'}/${s.reviewLimit?.maxReviewRounds ?? '?'})`,
+      ...common,
+    };
   }
   if (s.manualPause) {
     return { code: 'waiting_authorization', label: 'Waiting for user authorization', reason: paused || 'Manual pause active', ...common };

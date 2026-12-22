@@ -12,7 +12,7 @@
 
 ## نصب و اجرای سریع با یک دستور (Windows)
 
-ترمینال را در **ریشه مخزن Git پروژه خودتان** باز کنید و یکی از دستورهای زیر را اجرا کنید. این دستور نسخه `v1.0.1` را دانلود و با `SHA256SUMS.txt` راستی‌آزمایی می‌کند، `phaseherd` را نصب می‌کند، `doctor` و `init` را اجرا می‌کند و با `-Launch` خودش **Herdr (با UTF-8)** و **PhaseHerd** را اجرا می‌کند.
+ترمینال را در **ریشه مخزن Git پروژه خودتان** باز کنید و یکی از دستورهای زیر را اجرا کنید. این دستور نسخه `v1.0.2` را دانلود و با `SHA256SUMS.txt` راستی‌آزمایی می‌کند، `phaseherd` را نصب می‌کند، `doctor` و `init` را اجرا می‌کند و با `-Launch` خودش **Herdr (با UTF-8)** و **PhaseHerd** را اجرا می‌کند.
 
 ### پیش‌نیازهای حداقلی
 - **Node.js 24+** (برای `node:sqlite` داخلی)
@@ -25,12 +25,12 @@
 
 ### در PowerShell
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $v="1.0.1"; $f="$env:TEMP\phaseherd-install.ps1"; Invoke-WebRequest "https://github.com/MohamadHoseinSabour/phaseHerd/releases/download/v$v/install.ps1" -OutFile $f -UseBasicParsing; powershell -ExecutionPolicy Bypass -File $f -Version $v -Launch
+[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $v="1.0.2"; $f="$env:TEMP\phaseherd-install.ps1"; Invoke-WebRequest "https://github.com/MohamadHoseinSabour/phaseHerd/releases/download/v$v/install.ps1" -OutFile $f -UseBasicParsing; powershell -ExecutionPolicy Bypass -File $f -Version $v -Launch
 ```
 
 ### در CMD
 ```cmd
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $v='1.0.1'; $f=Join-Path $env:TEMP 'phaseherd-install.ps1'; Invoke-WebRequest ('https://github.com/MohamadHoseinSabour/phaseHerd/releases/download/v'+$v+'/install.ps1') -OutFile $f -UseBasicParsing; & $f -Version $v -Launch"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $v='1.0.2'; $f=Join-Path $env:TEMP 'phaseherd-install.ps1'; Invoke-WebRequest ('https://github.com/MohamadHoseinSabour/phaseHerd/releases/download/v'+$v+'/install.ps1') -OutFile $f -UseBasicParsing; & $f -Version $v -Launch"
 ```
 
 > اگر فقط می‌خواهید نصب و پیکربندی شود و فعلاً اجرا نشود، `-Launch` را حذف کنید. پس از نصب، هر بار فقط کافی است در ریشه پروژه اجرا کنید:
@@ -39,7 +39,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager
 > ```
 > این دستور خودش اگر Herdr باز نباشد، آن را با کدگذاری UTF-8 (و در صورت نصب بودن **Windows Terminal**) باز می‌کند، منتظر اتصال می‌ماند و کنترل‌کننده PhaseHerd را اجرا می‌کند.
 >
-> *(برای نصب آفلاین از کلون محلی یا فایل‌های منتشرشده: `npm run package` و سپس `-ArchivePath dist/phaseherd-1.0.1.zip -ChecksumsPath dist/SHA256SUMS.txt` را به `install/install.ps1` بدهید. برای ارتقا از `v1.0.0` کافی است کنترلر را متوقف کنید، نصب‌کننده `v1.0.1` را با `-SkipInit -SkipDoctor` اجرا کنید و سپس در ریشه پروژه `phaseherd resume` بزنید.)*
+> *(برای نصب آفلاین از کلون محلی یا فایل‌های منتشرشده: `npm run package` و سپس `-ArchivePath dist/phaseherd-1.0.2.zip -ChecksumsPath dist/SHA256SUMS.txt` را به `install/install.ps1` بدهید. برای ارتقا از `v1.0.0`/`v1.0.1` کافی است کنترلر را متوقف کنید، نصب‌کننده `v1.0.2` را با `-SkipInit -SkipDoctor` اجرا کنید و سپس در ریشه پروژه `phaseherd resume` بزنید. اگر اجرای قبلی در `COMPLETE / NOT APPROVED` متوقف شده است، با `phaseherd recover reopen-phase <phase-id>` فاز را بازگشایی کرده و سپس `phaseherd resume` بزنید.)*
 
 ---
 

@@ -2,6 +2,23 @@
 
 All notable changes to PhaseHerd are documented in this file.
 
+## [1.0.2] — 2026-12-22
+
+Critical recovery release fixing irreversible `COMPLETE / NOT APPROVED` termination when a phase reaches `maxReviewRounds`.
+
+### Added
+- **Safe phase reopen command (`phaseherd recover reopen-phase <phase-id>`)**: Reopens an unsuccessful `COMPLETE` (`NOT APPROVED`), `BLOCKED`, or `REVIEW_LIMIT` run at its current phase without creating a new run, preserving all approved phases, checkpoint tags, commits, worktrees, reports, `phaseBase`, and the current integration candidate.
+- **Transactional SQLite backup & historical final archiving (`src/recovery.mjs`)**: Creates and `PRAGMA quick_check`-verifies a `before-reopen-<phase>-r<rev>-seq<seq>` SQLite backup before mutating state, moves previous `final.json` and `final-report.html` into `<stateDir>/archive/<archiveId>/`, preserves per-attempt report files untouched, and rolls back moved files and in-memory state if persistence fails.
+- **Stale final-job reuse protection (`src/recovery.mjs`, `src/engine.mjs`)**: Archives previous un-superseded `final` jobs under `final-superseded-<n>` and generates fresh final job IDs (`final-r2`, `final-r3`, …) on subsequent finalizations.
+- **Per-phase authorized review-round extensions (`effectiveMaxReviewRounds`)**: Tracks operator-authorized extra review rounds in `s.reviewRoundExtensions[phase]` so reopening authorizes the next review round without modifying `.phaseherd/config.json` or relaxing limits on other phases.
+- **Recoverable `REVIEW_LIMIT` stage (`src/engine.mjs`, `src/recovery.mjs`)**: Reaching `maxReviewRounds` during `REVIEW` or `REVIEW_SLICES` now transitions to `REVIEW_LIMIT` (preserving findings and candidate) instead of irreversibly finalizing as `COMPLETE / NOT APPROVED`. Operators can authorize another review round via `phaseherd recover reopen-phase <phase-id>` (works offline under the project lock or queued on a live controller) or by raising `maxReviewRounds`.
+- **Regression test suites** (`tests/reopen.mjs`, `tests/reopen-engine.mjs`) covering `COMPLETE / NOT APPROVED` reopen (both `PLAN` and Fast Fix `WORK` paths), SQLite backup verification, archive preservation, stale final-job prevention, safety rejections, rollback on save failure, live-lock queueing, `REVIEW_LIMIT` recovery with fresh independent review, fresh `final-r2` job generation, and quota-guard enforcement.
+
+### Changed
+- **Status & resume guidance (`src/recovery.mjs`, `src/lifecycle.mjs`)**: `summarizeRunStatus` reports `complete_not_approved` for recoverable `COMPLETE / NOT APPROVED` runs and `waiting_authorization` for `REVIEW_LIMIT`. `phaseherd status` exposes `revision`, `candidate`, `reviewLimit`, `reviewRoundExtensions`, `reopenHistory`, and `finalHistory`. `phaseherd resume` prints the exact `phaseherd recover reopen-phase <phase-id>` hint when pointed at a `COMPLETE / NOT APPROVED` run.
+- **Strategist `PLAN` job spec (`src/engine.mjs`)**: Passes recovered `findings` directly inside the `plan` job spec JSON in addition to `controller.json`.
+- **Installers (`install/install.ps1`, `install/install.sh`)**: Default version updated to `1.0.2`.
+
 ## [1.0.1] — 2026-12-22
 
 Reliability & Recovery release resolving systemic scope-blocker stalls, unnecessary Lead Idle Guard interruptions, worker escalation pool leaks, misleading CLI argument errors, and unsafe upgrade edges.
