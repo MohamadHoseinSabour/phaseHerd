@@ -2,8 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { appendJsonl, readJson } from './core.mjs';
+import { spawn } from 'node:child_process';
+import { PACKAGE_ROOT, appendJsonl, readJson } from './core.mjs';
 import { listAgents, liveFor, readVisible, ready, sendPrompt } from './herdr.mjs';
+import { loadProfiles } from './config.mjs';
+import { getProvider } from './providers/index.mjs';
+import { selectPoolAccount } from './quota.mjs';
+import { switchAgentAccount } from './reconcile.mjs';
 import { getPreviewBranchInfo } from './preview.mjs';
 import { classifyBlocker, summarizeOperationalState, summarizeRunStatus } from './recovery.mjs';
 
@@ -14,22 +19,51 @@ export function redactSecrets(val) {
   return val.replace(SECRET_TEXT_RE, '[REDACTED]');
 }
 
+export function leadChatRepliesDir(stateDir) {
+  return path.join(stateDir, 'lead-chat-replies');
+}
+
 function readChatHistory(stateDir, limit = 40) {
   if (!stateDir) return [];
   const p = path.join(stateDir, 'lead-chat.jsonl');
-  if (!fs.existsSync(p)) return [];
-  try {
-    return fs.readFileSync(p, 'utf8')
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .slice(-limit)
-      .map((line) => {
-        try { return JSON.parse(line); } catch { return null; }
-      })
-      .filter(Boolean);
-  } catch {
-    return [];
+  const repliesDir = leadChatRepliesDir(stateDir);
+  const replies = new Map();
+  if (fs.existsSync(repliesDir)) {
+    for (const name of fs.readdirSync(repliesDir)) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const r = readJson(path.join(repliesDir, name));
+        const id = r.id || name.replace(/\.json$/i, '');
+        if (typeof r.text === 'string' && r.text.trim()) {
+          replies.set(id, {
+            id: `${id}-reply`,
+            replyTo: id,
+            at: r.at || new Date().toISOString(),
+            role: 'lead',
+            accountProfile: r.accountProfile || null,
+            text: redactSecrets(r.text.trim()).slice(0, 8000),
+          });
+        }
+      } catch {}
+    }
   }
+  const base = [];
+  if (fs.existsSync(p)) {
+    try {
+      for (const line of fs.readFileSync(p, 'utf8').split(/\r?\n/).filter(Boolean)) {
+        try {
+          const item = JSON.parse(line);
+          base.push(item);
+          if (item.role === 'user' && replies.has(item.id)) {
+            base.push(replies.get(item.id));
+            replies.delete(item.id);
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+  for (const extra of replies.values()) base.push(extra);
+  return base.slice(-limit);
 }
 
 function readSanitizedReport(stateDir, j) {
@@ -396,7 +430,7 @@ svg text{font-family:system-ui,-apple-system,Segoe UI,sans-serif;user-select:non
 /* Chat */
 .chat-box{display:flex;flex-direction:column;height:100%;min-height:280px;max-height:360px}
 .chat-log{flex:1;overflow:auto;background:#0c1424;border:1px solid #202f49;border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px;margin-bottom:8px}
-.msg{padding:7px 10px;border-radius:9px;font-size:12.5px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg{padding:7px 10px;border-radius:9px;font-size:12.5px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;text-align:start;unicode-bidi:plaintext}
 .msg.user{background:#1d3b66;align-self:flex-end;max-width:88%}
 .msg.lead{background:#16302a;border:1px solid #245749;align-self:flex-start;max-width:92%}
 .msg.err{background:#4f211c;border:1px solid #8a372f}
@@ -504,7 +538,7 @@ async function command(action,target){
   try{
     const r=await fetch('/control',{method:'POST',headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify({action,target})});
     const d=await r.json();
-    tx(el('message'),d.id?('OK: '+d.id.slice(0,8)):(d.error||'Error'));
+    tx(el('message'),d.spawnedController?(isRtl?'کنترلر در حال راه‌اندازی…':'Starting controller…'):(d.id?('OK: '+d.id.slice(0,8)):(d.error||'Error')));
   }catch(e){tx(el('message'),'Error: '+e.message);}finally{busy=false;}
 }
 el('pause').onclick=()=>command('pause');
@@ -679,7 +713,12 @@ async function refresh(){
     const items=s.leadChat||[];
     if(!items.length)chat.replaceChildren(node('small',isRtl?'هنوز پیامی ارسال نشده. از اینجا مستقیم با Tech Lead گفتگو کنید.':'No messages yet. Chat directly with your Tech Lead here.'));
     else{
-      chat.replaceChildren(...items.map(m=>node('div',(m.role==='user'?'You: ':'Lead: ')+m.text,'msg '+(m.role==='user'?'user':m.error?'err':'lead'))));
+      chat.replaceChildren(...items.map(m=>{
+        const label=m.role==='user'?'You: ':'Lead'+(m.accountProfile?' ('+m.accountProfile+')':'')+': ';
+        const d=node('div',label+m.text,'msg '+(m.role==='user'?'user':m.error?'err':'lead'));
+        d.setAttribute('dir','auto');
+        return d;
+      }));
       chat.scrollTop=chat.scrollHeight;
     }
 
@@ -705,7 +744,14 @@ async function refresh(){
 
     // Blocker & quota
     const still=s.controlStatus?.stillExecuting||[];
-    tx(el('attention'),(s.paused||op?.reason||${JSON.stringify(t.noAlert)})+(still.length?' | Executing: '+still.join(', '):''));
+    const attBox=el('attention');
+    tx(attBox,(s.paused||op?.reason||${JSON.stringify(t.noAlert)})+(still.length?' | Executing: '+still.join(', '):''));
+    if(s.stage==='REVIEW_LIMIT'&&s.phaseId){
+      const rBtn=node('button',isRtl?'مجوز دور بعدی بازبینی ('+s.phaseId+')':'Authorize Next Review Round ('+s.phaseId+')','good');
+      rBtn.style.marginInlineStart='10px';
+      rBtn.onclick=()=>command('reopen-phase',s.phaseId);
+      attBox.append(' ',rBtn);
+    }
     el('quota').replaceChildren(...(s.quota?.accounts||[]).map(a=>{
       const x=node('div',null,'metric'),b=node('div',null,'bar'),i=node('i');
       const pct=a.remaining;
@@ -849,30 +895,52 @@ export async function dashboard(db, cfg, project) {
         raw += chunk;
         if (raw.length > 8192) req.destroy();
       });
-      req.on('end', () => {
+      req.on('end', async () => {
         try {
           const body = JSON.parse(raw);
           const message = typeof body.message === 'string' ? body.message.trim() : '';
           if (!message || message.length > 2000) throw Error('Message must be 1..2000 characters');
           const s = db.load();
-          const lead = (s.agents || []).find((a) => a.role === 'lead');
+          let lead = (s.agents || []).find((a) => a.role === 'lead');
           if (!lead) throw Error('Tech Lead agent not configured');
           const chatId = randomBytes(6).toString('hex');
           const chatFile = path.join(s.stateDir, 'lead-chat.jsonl');
+          const repliesDir = leadChatRepliesDir(s.stateDir);
+          fs.mkdirSync(repliesDir, { recursive: true });
+          const replyPath = path.join(repliesDir, `${chatId}.json`);
           appendJsonl(chatFile, { id: chatId, at: new Date().toISOString(), role: 'user', text: redactSecrets(message) });
           let delivered = false;
           let deliverError = null;
+          let switchedTo = null;
           try {
-            const live = liveFor(lead, listAgents());
+            let live = liveFor(lead, listAgents());
             if (!live) throw Error('Tech Lead session not currently live in Herdr; click Reconcile Team or run phaseherd resume.');
-            const prompt = `Direct user message via Dashboard (${chatId}): ${message}\n(Read ${path.join(s.stateDir, 'team-status.json')} for live project status. Answer concisely in the user's language. Do not modify source code or state directly; use phaseherd lead-request if a controller action is requested.)`;
+            // Quota-aware pool rebalancing for direct chat when Lead is idle & accountPools is enabled.
+            const poolCfg = cfg.quota?.accountPools?.[lead.provider];
+            if (Array.isArray(poolCfg) && poolCfg.length >= 2 && ready(live) && Array.isArray(s.quota?.accounts)) {
+              const profilesObj = loadProfiles();
+              s.rrCounters ??= {};
+              const choice = selectPoolAccount(lead, cfg, s.quota.accounts, profilesObj, s.rrCounters);
+              if (choice) {
+                const adapter = getProvider(lead.provider);
+                if (adapter) {
+                  if (typeof choice.nextCursor === 'number') s.rrCounters[lead.provider] = choice.nextCursor;
+                  const sw = await switchAgentAccount(s, lead, choice, adapter, (ev, d) => db.save(s, ev, d), { pollAttempts: 12, pollDelayMs: 800, restartInPane: true });
+                  if (sw.restarted) {
+                    switchedTo = choice.profileId;
+                    live = liveFor(lead, listAgents());
+                  }
+                }
+              }
+            }
+            const prompt = `Direct user message via Dashboard (${chatId}): ${message}\nRead ${path.join(s.stateDir, 'team-status.json')} for live project status. Answer concisely in the user's language. Write your full reply atomically as UTF-8 JSON {"id":"${chatId}","at":"<ISO>","accountProfile":"${lead.profileId || 'default'}","text":"<your reply>"} to ${JSON.stringify(replyPath)} so it renders cleanly inside the Dashboard chat box. Do not modify source code or state directly; use phaseherd lead-request if a controller action is requested.`;
             sendPrompt(lead.name, prompt);
             delivered = true;
           } catch (e) {
             deliverError = e.message;
             appendJsonl(chatFile, { id: `${chatId}-err`, at: new Date().toISOString(), role: 'lead', error: true, text: deliverError });
           }
-          json(delivered ? 200 : 409, { ok: delivered, id: chatId, delivered, error: deliverError });
+          json(delivered ? 200 : 409, { ok: delivered, id: chatId, delivered, accountProfile: lead.profileId || 'default', switchedTo, error: deliverError });
         } catch (e) {
           json(400, { error: e.message });
         }
@@ -895,7 +963,24 @@ export async function dashboard(db, cfg, project) {
           if (!['pause', 'stop', 'resume', 'retry', 'recover-agents', 'sync-preview', 'lead-consult', 'replan-task', 'reopen-phase', 'approve-auth', 'deny-auth'].includes(body.action)) {
             throw Error('Invalid control action');
           }
-          json(200, { id: db.enqueue(body.action, body.target || null) });
+          const id = db.enqueue(body.action, body.target || null);
+          let spawnedController = false;
+          if (body.action === 'resume') {
+            const beat = db.heartbeat();
+            const stale = !beat || (Date.now() - beat > 25000);
+            if (stale) {
+              try {
+                const child = spawn(
+                  process.execPath,
+                  [path.join(PACKAGE_ROOT, 'bin', 'phaseherd.mjs'), 'resume', '--project', project],
+                  { detached: true, stdio: 'ignore', windowsHide: true }
+                );
+                child.unref();
+                spawnedController = true;
+              } catch {}
+            }
+          }
+          json(200, { id, spawnedController });
         } catch (e) {
           json(400, { error: e.message });
         }

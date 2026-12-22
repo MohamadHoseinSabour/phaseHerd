@@ -1,6 +1,6 @@
 {
   "name": "phaseherd",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Local-first, resilient, provider-agnostic multi-agent software development orchestrator built around Herdr.",
   "type": "module",
   "main": "./src/cli.mjs",

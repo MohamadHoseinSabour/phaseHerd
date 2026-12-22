@@ -2,6 +2,16 @@
 
 All notable changes to PhaseHerd are documented in this file.
 
+## [1.2.1] — 2026-12-22
+
+Two-way dashboard Tech Lead chat replies (clean RTL Persian rendering), quota-aware pool rebalancing on direct chat, one-click offline controller resume, and one-click `REVIEW_LIMIT` authorization button.
+
+### Added
+- **Structured two-way Dashboard Tech Lead chat (`lead-chat-replies/<chatId>.json`)**: `POST /chat` instructs Tech Lead to write its reply atomically to `<stateDir>/lead-chat-replies/<chatId>.json`; `GET /state` merges and secret-redacts replies directly underneath the matching user message with `dir="auto"` / `unicode-bidi: plaintext` so Persian replies render cleanly RTL inside the browser even when dashboard chrome is English.
+- **Quota-aware `accountPools` check on direct dashboard chat**: When `accountPools` is enabled and Tech Lead is idle, `POST /chat` rebalances Lead onto the healthier authorized pool account before sending the prompt.
+- **One-click offline `Resume` in Dashboard**: When `POST /control` receives `resume` while the controller heartbeat is stale/stopped, the dashboard spawns `phaseherd resume --project <dir>` detached automatically.
+- **One-click `Authorize Next Review Round` button**: Displayed directly on the blocker banner whenever `stage === 'REVIEW_LIMIT'`.
+
 ## [1.2.0] — 2026-12-22
 
 Quota-aware multi-account pool load balancing, consolidated `pre-main` preview branch for approved phases (with explicit `promote-main`), and interactive visual Control Center dashboard with live SVG workflow schematic, per-agent response inspector, and direct Tech Lead chat.

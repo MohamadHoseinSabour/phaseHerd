@@ -202,6 +202,19 @@ try {
   assert.ok(Array.isArray(sanitized.flow) && sanitized.flow.length === 1);
   assert.ok(!JSON.stringify(sanitized).includes(fakeKey));
 
+  // Two-way chat reply merging + secret redaction + RTL Persian preservation
+  fs.appendFileSync(path.join(dashDir, 'lead-chat.jsonl'), JSON.stringify({ id: 'c1', role: 'user', text: 'وضعیت چیست؟' }) + '\n');
+  fs.mkdirSync(path.join(dashDir, 'lead-chat-replies'), { recursive: true });
+  fs.writeFileSync(
+    path.join(dashDir, 'lead-chat-replies', 'c1.json'),
+    JSON.stringify({ id: 'c1', accountProfile: 'gpt-02', text: `فاز ۲ از ۲۰ تکمیل شده ${fakeKey}` })
+  );
+  const withChat = sanitizeDashboardState(dState, db, cfg);
+  assert.equal(withChat.leadChat.length, 2);
+  assert.equal(withChat.leadChat[1].role, 'lead');
+  assert.equal(withChat.leadChat[1].accountProfile, 'gpt-02');
+  assert.equal(withChat.leadChat[1].text, 'فاز ۲ از ۲۰ تکمیل شده [REDACTED]');
+
   const detail = buildAgentDetail(dState, 'dash-v120-w01', { includeVisible: false });
   assert.equal(detail.jobs[0].report.summary, 'Completed with [REDACTED]');
 
