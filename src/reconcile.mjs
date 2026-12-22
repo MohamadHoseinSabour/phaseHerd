@@ -550,6 +550,7 @@ export function resetReconcileBackoff(s) {
 export async function switchAgentAccount(s, a, choice, adapter, save, {
   pollAttempts = 15,
   pollDelayMs = 1000,
+  settleMs = 2500,
   restartInPane = true,
 } = {}) {
   const prev = {
@@ -598,6 +599,9 @@ export async function switchAgentAccount(s, a, choice, adapter, save, {
     herdrExec('pane', 'run', a.paneId, cmd);
     const recognized = await waitForRecognition(a, a.paneId, pollAttempts, pollDelayMs);
     if (recognized) {
+      // Allow freshly booted TUI CLIs (e.g. Codex) to finish rendering their input box
+      // so the very next prompt is never swallowed during startup.
+      if (settleMs > 0) await sleep(settleMs);
       save('agent-account-restarted', { agent: a.name, profileId: a.profileId, paneId: a.paneId, sessionId: a.sessionId || null });
       projection(s);
       return { switched: true, restarted: true };

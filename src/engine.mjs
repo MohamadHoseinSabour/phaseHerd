@@ -534,6 +534,7 @@ export async function engine(store, s, cfg, opts = {}) {
           const sw = await switchAgentAccount(s, a, choice, adapter, save, {
             pollAttempts: opts.reconcilePollAttempts ?? 15,
             pollDelayMs: opts.reconcilePollDelayMs ?? 1000,
+            settleMs: opts.accountSwitchSettleMs ?? 2500,
             restartInPane: a.mode !== 'headless',
           });
           if (!sw.restarted && a.mode !== 'headless') {
@@ -731,6 +732,40 @@ export async function engine(store, s, cfg, opts = {}) {
     console.log(`RETRY queued: ${j.id}`);
   }
 
+  // Deterministically recover an auxiliary supervise/advice job that stopped idle without a report
+  // (e.g., prompt swallowed after pane restart or account switch) instead of stalling silently forever.
+  function recoverStalledAux(auxJob, ls) {
+    if (!auxJob || !auxiliary(auxJob) || auxJob.status !== 'sent' || auxJob.issueKind !== 'idle') return false;
+    if (readReport(auxJob)) return false;
+    const auxAgent = agent(auxJob.agent);
+    if (!auxAgent || !ready(lookup(auxAgent, ls))) return false;
+    if ((auxJob.attempt || 0) >= 2) {
+      const sig = `${auxJob.id}|a${auxJob.attempt}|aux-exhausted`;
+      if (auxJob.exhaustedSig !== sig) {
+        auxJob.exhaustedSig = sig;
+        save('aux-retry-limit-reached', { id: auxJob.id, attempt: auxJob.attempt });
+        recordAuthorizationRequest(s, {
+          category: 'owner_decision',
+          target: auxJob.target || auxJob.id,
+          reason: `Auxiliary job ${auxJob.id} remained idle without a report after retry. Check ${auxAgent.name} pane or resolve underlying blocker: ${s.jobs[auxJob.target]?.issue || auxJob.issue}`,
+          options: ['Retry target', 'Resolve blocker', 'Keep paused'],
+          source: 'controller',
+        });
+        note(`Recoverable wait: ${auxJob.id} stayed idle without a report after auto-retry (check underlying blocker on ${auxJob.target || auxJob.id}).`);
+      }
+      return false;
+    }
+    auxJob.status = 'pending';
+    auxJob.body += '\nRecovery: Previous attempt ended idle without writing reportPath (prompt may have arrived during CLI startup). Inspect evidence and write the JSON report atomically now.';
+    delete auxJob.issue;
+    delete auxJob.issueAt;
+    delete auxJob.issueKind;
+    delete auxJob.blockedSince;
+    save('aux-deterministic-retry', { id: auxJob.id, attempt: auxJob.attempt + 1, reason: 'idle without report' });
+    console.log(`AUX RETRY queued: ${auxJob.id}`);
+    return true;
+  }
+
   async function supervise(ls) {
     const troubled = Object.values(s.jobs).filter(
       (j) =>
@@ -834,7 +869,10 @@ export async function engine(store, s, cfg, opts = {}) {
         true
       );
       if (!r) {
-        if (sj.issue) note(`Supervisor needs attention: ${sj.id}`);
+        if (sj.issue) {
+          if (recoverStalledAux(sj, ls)) return;
+          note(`Supervisor needs attention: ${sj.id} (target ${j.id}: ${j.issue})`);
+        }
         return;
       }
       if (r.decision === 'ESCALATE') {
@@ -856,7 +894,10 @@ export async function engine(store, s, cfg, opts = {}) {
           (rep) => must(rep.status === 'DONE' && ['RETRY', 'WAIT', 'ESCALATE', 'MANUAL', 'REPLAN'].includes(rep.decision) && str(rep.reason) && typeof rep.advice === 'string', 'Invalid escalation advice'),
           true
         );
-        if (!er) return;
+        if (!er) {
+          if (ej.issue) recoverStalledAux(ej, ls);
+          return;
+        }
         if (er.decision === 'ESCALATE' && mgr.role !== 'lead') {
           const lj = createJob(
             `${j.id}-lead-advice-a${j.attempt}`,
@@ -872,7 +913,10 @@ export async function engine(store, s, cfg, opts = {}) {
             (rep) => must(rep.status === 'DONE' && ['RETRY', 'WAIT', 'ESCALATE', 'MANUAL'].includes(rep.decision) && str(rep.reason) && typeof rep.advice === 'string', 'Invalid lead advice'),
             true
           );
-          if (!lr) return;
+          if (!lr) {
+            if (lj.issue) recoverStalledAux(lj, ls);
+            return;
+          }
           j.supervisedAttempt = j.attempt;
           save('lead-escalation', { id: j.id, decision: lr.decision });
           if (lr.decision === 'RETRY') {

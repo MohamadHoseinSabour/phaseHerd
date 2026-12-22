@@ -277,3 +277,49 @@ test('engine v1.1.0: retry limit escalates once to Tech Lead and enters recovera
     fs.rmSync(f.root, { recursive: true, force: true });
   }
 });
+
+test('engine v1.2.2: stalled auxiliary supervise job auto-retries once instead of freezing silently', async () => {
+  interruptsSent.length = 0;
+  promptsSent.length = 0;
+  quotaPercent = 85;
+  const f = makeFixture();
+  f.cfg.idleGraceSeconds = 0.05;
+  f.cfg.deterministicIdleRetry = false;
+  fs.mkdirSync(path.join(f.stateDir, 'reports'), { recursive: true });
+  fs.writeFileSync(
+    path.join(f.stateDir, 'reports', 'p-p01-r1-task-t1-a1.json'),
+    JSON.stringify({ jobId: 'p-p01-r1-task-t1', attempt: 1, inputSha: f.s.candidate, status: 'BLOCKED', summary: 'Review blocked on PostgreSQL' })
+  );
+  f.s.jobs['p-p01-r1-task-t1'].issue = 'Review blocked on PostgreSQL';
+  f.s.jobs['p-p01-r1-task-t1'].issueKind = 'report';
+  f.s.jobs['p-p01-r1-task-t1'].attempt = 1;
+  f.s.jobs['p-p01-r1-task-t1-supervise-a1-c1'] = {
+    id: 'p-p01-r1-task-t1-supervise-a1-c1',
+    kind: 'supervise',
+    agent: 'ph-v110-test-supervisor',
+    target: 'p-p01-r1-task-t1',
+    inputSha: f.s.candidate,
+    status: 'sent',
+    attempt: 1,
+    sentAt: Date.now() - 5000,
+    body: 'supervise',
+    issue: 'Idle without a valid completion report',
+    issueKind: 'idle',
+  };
+  liveAgents.find((a) => a.name === 'ph-v110-test-lead').agent_status = 'idle';
+  liveAgents.find((a) => a.name === 'ph-v110-test-w01').agent_status = 'idle';
+  liveAgents.find((a) => a.name === 'ph-v110-test-supervisor').agent_status = 'idle';
+  f.db.save(f.s, 'stalled-aux-fixture');
+
+  const running = engine(f.db, f.s, f.cfg, { pollMs: 50, drainTimeoutMs: 2000, reconcileIntervalMs: 60000 });
+  try {
+    await waitFor(() => f.db.events(200).some((e) => e.event === 'aux-deterministic-retry'));
+    await waitFor(() => f.db.load().jobs['p-p01-r1-task-t1-supervise-a1-c1'].attempt >= 2);
+    assert.ok(f.db.load().jobs['p-p01-r1-task-t1-supervise-a1-c1'].attempt >= 2);
+  } finally {
+    f.db.enqueue('stop');
+    await running;
+    f.db.close();
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});

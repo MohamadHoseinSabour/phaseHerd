@@ -2,6 +2,14 @@
 
 All notable changes to PhaseHerd are documented in this file.
 
+## [1.2.2] — 2026-12-22
+
+Fixes silent stalls when an auxiliary `supervise` / `advice` job stops idle without a report (e.g., prompt swallowed right after account-pool restart).
+
+### Fixed
+- **TUI startup settle grace on account switch (`src/reconcile.mjs`)**: Waits `settleMs` (default `2500ms`) after Herdr recognizes a newly restarted agent pane before dispatching the next prompt, preventing freshly booted Codex/CLI TUIs from swallowing the prompt during startup rendering.
+- **Automatic recovery of stalled auxiliary jobs (`src/engine.mjs`)**: Added `recoverStalledAux` so if a `supervise` or `advice` job goes `idle` without a report, the controller deterministically retries it once (instead of stalling silently forever in `Recovering from failure`), and if it still lacks a report after retry, surfaces the underlying blocker in a recoverable `waiting_authorization` owner decision. Also appends the target job's issue directly to `Supervisor needs attention` messages so environment blockers (e.g., missing PostgreSQL/Docker) are never masked.
+
 ## [1.2.1] — 2026-12-22
 
 Two-way dashboard Tech Lead chat replies (clean RTL Persian rendering), quota-aware pool rebalancing on direct chat, one-click offline controller resume, and one-click `REVIEW_LIMIT` authorization button.
