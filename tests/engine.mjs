@@ -59,6 +59,7 @@ try {
   // Disable deterministic first-idle retry here so this test exercises the Supervisor LLM escalation path directly.
   Object.assign(cfg, {
     deterministicIdleRetry: false,
+    leadStrictIdleGuard: true,
     idleGraceSeconds: 0.1,
     blockedGraceSeconds: 0.1,
     leadIdleGraceSeconds: 0.1,

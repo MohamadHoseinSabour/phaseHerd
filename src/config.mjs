@@ -73,6 +73,8 @@ export function createDefaultConfig({
     leadConsultMinutes: 5,
     leadDirectConsult: true,
     leadDirectConsultMinutes: 20,
+    leadStrictIdleGuard: false,
+    autoReconcile: true,
     autoScopeReplan: true,
     maxScopeReplansPerPhase: 2,
     contextCheckSeconds: 60,
@@ -81,6 +83,9 @@ export function createDefaultConfig({
     maxLinesPerReviewSlice: 1200,
     quota: {
       policy: quotaPolicy, // 'strict' | 'conservative'
+      onExhausted: 'pause_all', // 'pause_all' | 'wait_provider' | 'continue_independent'
+      autoResume: false,
+      providerBackoffSeconds: 30,
       stopRemainingPercent: 5,
       dispatchRemainingPercent: 8,
       pollSeconds: 30,
@@ -203,6 +208,9 @@ export function validateConfig(cfg, { profiles = null, requireAgyConfirm = false
 
   must(cfg.quota && typeof cfg.quota === 'object', 'Missing quota configuration');
   must(['strict', 'conservative'].includes(cfg.quota.policy), "quota.policy must be 'strict' or 'conservative'");
+  must(cfg.quota.onExhausted == null || ['pause_all', 'wait_provider', 'continue_independent'].includes(cfg.quota.onExhausted), "quota.onExhausted must be 'pause_all', 'wait_provider', or 'continue_independent'");
+  must(cfg.quota.autoResume == null || typeof cfg.quota.autoResume === 'boolean', 'quota.autoResume must be boolean');
+  must(cfg.quota.providerBackoffSeconds == null || (Number.isInteger(cfg.quota.providerBackoffSeconds) && cfg.quota.providerBackoffSeconds >= 5 && cfg.quota.providerBackoffSeconds <= 600), 'quota.providerBackoffSeconds must be 5..600');
   must(Number.isFinite(cfg.quota.stopRemainingPercent) && cfg.quota.stopRemainingPercent >= 1 && cfg.quota.stopRemainingPercent < 100, 'quota.stopRemainingPercent must be 1..99');
   must(Number.isFinite(cfg.quota.dispatchRemainingPercent) && cfg.quota.dispatchRemainingPercent >= cfg.quota.stopRemainingPercent && cfg.quota.dispatchRemainingPercent < 100, 'quota.dispatchRemainingPercent must be >= stopRemainingPercent and < 100');
   must(Number.isInteger(cfg.quota.pollSeconds) && cfg.quota.pollSeconds >= 15 && cfg.quota.pollSeconds <= 120, 'quota.pollSeconds must be 15..120');
@@ -210,6 +218,8 @@ export function validateConfig(cfg, { profiles = null, requireAgyConfirm = false
   must(Number.isInteger(cfg.maxReviewRounds) && cfg.maxReviewRounds >= 1 && cfg.maxReviewRounds <= 6, 'maxReviewRounds must be 1..6');
   must(cfg.leadDirectConsult == null || typeof cfg.leadDirectConsult === 'boolean', 'leadDirectConsult must be boolean');
   must(cfg.leadDirectConsultMinutes == null || (Number.isInteger(cfg.leadDirectConsultMinutes) && cfg.leadDirectConsultMinutes >= 1 && cfg.leadDirectConsultMinutes <= 60), 'leadDirectConsultMinutes must be 1..60');
+  must(cfg.leadStrictIdleGuard == null || typeof cfg.leadStrictIdleGuard === 'boolean', 'leadStrictIdleGuard must be boolean');
+  must(cfg.autoReconcile == null || typeof cfg.autoReconcile === 'boolean', 'autoReconcile must be boolean');
   must(cfg.autoScopeReplan == null || typeof cfg.autoScopeReplan === 'boolean', 'autoScopeReplan must be boolean');
   must(cfg.maxScopeReplansPerPhase == null || (Number.isInteger(cfg.maxScopeReplansPerPhase) && cfg.maxScopeReplansPerPhase >= 1 && cfg.maxScopeReplansPerPhase <= 5), 'maxScopeReplansPerPhase must be 1..5');
   must(Number.isInteger(cfg.maxRetries) && cfg.maxRetries >= 0 && cfg.maxRetries <= 3, 'maxRetries must be 0..3');

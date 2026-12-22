@@ -2,6 +2,27 @@
 
 All notable changes to PhaseHerd are documented in this file.
 
+## [1.1.0] — 2026-12-22
+
+Autonomous team lifecycle and user experience redesign: single Tech Lead conversational interface, automatic Herdr session reconciliation, global `pause`/`stop`/`resume` controls with honest drain reporting, centralized quota reset/policy management, 12-state operational model, and delegation policy.
+
+### Added
+- **Automatic Agent Session Reconciliation (`src/reconcile.mjs`, `src/herdr.mjs`)**: Reconciles persisted team roles against live Herdr workspaces, panes, `agent_session` IDs, terminal IDs, provider identities, and Git worktrees on startup, explicit resume, and missing-session detection. Reconnects live agents whose `terminal_id` changed or `name` dropped (e.g. `w02`/`w03` after Herdr restart), captures and persists `sessionId`, reuses idle bare shell panes with preserved `CODEX_HOME`/provenance env vars instead of spawning duplicate tabs, recreates missing workspaces/tabs when Herdr state is wiped, retires unused escalated agents to prevent duplicate worktree ownership, and uses bounded exponential backoff on startup failures.
+- **Validated Tech Lead Bridge & Delegation Policy (`src/lead-bridge.mjs`, `docs/delegation.md`)**: Publishes sanitized `<stateDir>/team-status.json` snapshots (EN + FA labels, progress, live agents, quotas/reset times, blockers, recovery activity, pending owner decisions) and processes strictly allowlisted requests via `phaseherd lead-request <action>` or `<stateDir>/lead-requests/*.json` with receipts in `lead-responses/` and audit archiving in `processed/`. Supports `status`, `pause`, `resume`, `stop`, `recover-agents`, `retry`, `replan-task`, `reopen-phase`, `escalate-task`, `verify-retry`, `update-requirements`, `update-priority` (unstarted phases only), and `request-authorization`. Explicitly forbids disabling quotas, enabling paid credits, switching providers, modifying protected paths, or self-approving authorizations.
+- **Scoped Authorization Deduplication**: Tracks granted owner approvals (`grantedAuthorizations`, never storing secrets) so users are never asked repeatedly within the same scope.
+- **Global `STOP` & Honest Drain Controls (`src/lifecycle.mjs`, `src/engine.mjs`, `src/cli.mjs`, `src/dashboard.mjs`)**: Adds `phaseherd stop` (and dashboard **Stop Project** button) plus unified `withProjectLockOrQueue` locking across `pause`, `stop`, and `reopen-phase`. Tracks `controlStatus.stillExecuting` and never reports `paused`/`stopped` while managed agents are still executing.
+- **12-State Operational Lifecycle Model (`summarizeOperationalState` in `src/recovery.mjs`)**: Distinguishes `running`, `pausing`, `paused`, `stopping`, `stopped`, `restoring_agents`, `waiting_quota`, `waiting_provider`, `recovering_failure`, `waiting_authorization`, `reviewing`, and `completed` (strictly `APPROVED` only) with English and Persian labels.
+- **Centralized Quota Reset & Policy Options (`src/quota.mjs`, `src/config.mjs`)**: Extracts earliest `resetAt` ISO timestamps from quota telemetry, formats shared-account blockers with affected roles and reset times, clearly distinguishes `UNKNOWN (not unlimited)` from `FREE MODEL` and percentage telemetry, and adds opt-in `quota.onExhausted` (`pause_all` default | `wait_provider` | `continue_independent`), `quota.autoResume` (`false` default), and `quota.providerBackoffSeconds` (`30` default).
+- **Dashboard Enhancements (`src/dashboard.mjs`)**: Displays operational state, phase progress, current task, pending owner authorizations (Approve/Deny), quota reset times, recovery/reconciliation activity, and global Resume/Pause/Stop/Reconcile controls in both EN/LTR and FA/RTL.
+- **Comprehensive v1.1.0 Regression Suites (`tests/v110-lifecycle.mjs`, `tests/v110-engine.mjs`)**: Covers cloned Varno MVP `ph-mxx9gzfa-c61f` reconciliation, workspace wipe recovery, match safety against pane stealing, quota reset/unknown/independent policies, Lead bridge validation & forbidden rejections, priority reordering, scoped auth deduplication, all 12 operational states, v1.0.x config compatibility, stale lock cleanup, non-interrupted Lead consultation, quota auto-resume, honest stop draining, and single-shot retry-limit escalation.
+
+### Changed
+- **Non-interrupting Tech Lead Default (`src/config.mjs`, `src/engine.mjs`)**: `leadStrictIdleGuard` now defaults to `false` so legitimate conversations with the Tech Lead are not interrupted merely because no implementation job is assigned (legacy aggressive guard remains available via explicit `leadStrictIdleGuard: true`).
+- **Retry-Limit Escalation (`src/engine.mjs`)**: Deduplicates unchanged exhausted failures by SHA-256 signature, escalates once to Tech Lead advice, and enters a recoverable waiting state with a pending owner decision instead of looping or terminating unfinished runs.
+- **Manifest Projection (`src/provision.mjs`)**: Includes `liveStatus`, `sessionId`, `teamStatus`, `leadRequestsDir`, and `leadResponsesDir` for safe Tech Lead inspection.
+- **Installers (`install/install.ps1`, `install/install.sh`)**: Default version updated to `1.1.0`.
+- **Watchdog (`src/watchdog.mjs`)**: Respects intentional `stopRequested` state and exits cleanly.
+
 ## [1.0.2] — 2026-12-22
 
 Critical recovery release fixing irreversible `COMPLETE / NOT APPROVED` termination when a phase reaches `maxReviewRounds`.

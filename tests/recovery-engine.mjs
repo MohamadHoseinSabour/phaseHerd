@@ -19,6 +19,7 @@ const cfg = {
   leadConsultMinutes: 5,
   leadDirectConsult: true,
   leadDirectConsultMinutes: 20,
+  leadStrictIdleGuard: true,
   autoScopeReplan: true,
   jobTimeoutMinutes: 45,
   idleGraceSeconds: 30,

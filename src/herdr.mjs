@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { run, runSoft, resolveBin, sleep, win } from './core.mjs';
+import { normalizePathCmp, run, runSoft, resolveBin, sleep, win } from './core.mjs';
 
 export function herdrBin(env = process.env) {
   return resolveBin('herdr', env);
@@ -96,8 +96,65 @@ export const liveFor = (a, list) =>
 
 export const ready = (l) => !!l && ['idle', 'done'].includes(l.agent_status);
 
+export function extractSessionId(entry) {
+  const val = entry?.agent_session?.value;
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed || !/^[a-zA-Z0-9_.:@-]{3,160}$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function sameCwd(a, b) {
+  if (!a || !b || typeof a !== 'string' || typeof b !== 'string') return false;
+  try {
+    return normalizePathCmp(a) === normalizePathCmp(b);
+  } catch {
+    return false;
+  }
+}
+
+const SHELL_TITLE_RE = /(?:powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd\.exe|windows\\system32\\cmd|bash|zsh|fish|\/sh\b|^sh$)/i;
+
+export function isShellPane(pane) {
+  if (!pane) return false;
+  if (pane.agent) return false;
+  if (pane.agent_status && pane.agent_status !== 'unknown') return false;
+  const title = String(pane.terminal_title_stripped || pane.terminal_title || '').trim();
+  if (!title) return true;
+  return SHELL_TITLE_RE.test(title);
+}
+
+export function listWorkspaces() {
+  try {
+    const res = herdrCall('workspace', 'list');
+    return Array.isArray(res.workspaces) ? res.workspaces : [];
+  } catch {
+    return null;
+  }
+}
+
+export function listPanes(workspaceId = null) {
+  try {
+    const args = ['pane', 'list'];
+    if (workspaceId) args.push('--workspace', workspaceId);
+    const res = herdrCall(...args);
+    return Array.isArray(res.panes) ? res.panes : [];
+  } catch {
+    return [];
+  }
+}
+
 export function listAgents() {
   return herdrCall('agent', 'list').agents || [];
+}
+
+export function captureSessionId(agentState, liveEntry) {
+  const sid = extractSessionId(liveEntry);
+  if (sid && agentState && agentState.sessionId !== sid) {
+    agentState.sessionId = sid;
+    return true;
+  }
+  return false;
 }
 
 export function sendSoftInterrupt(agentName) {

@@ -105,3 +105,26 @@ phaseherd resume
 ## UTF-8 & Terminal Rendering Notes
 
 PhaseHerd performs all JSON, SQLite, job/report, and CLI serialization in UTF-8 (and strips UTF-8 BOM on input). On Windows PowerShell 5.1, piped native stdout uses `[Console]::OutputEncoding`, which defaults to the OEM code page; run `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` in PowerShell if Persian characters appear garbled. Persian BiDi shaping inside Herdr grid panes depends on Herdr itself (`ui.pane_transforms = ["bidi"]`, not supported in Herdr 0.9.5). Use `phaseherd dashboard` (`"reportLanguage": "fa"`) and `final-report.html` for properly shaped RTL Persian output.
+
+## Automatic Session Reconciliation & Safe Upgrade to `v1.1.0`
+
+Starting in `v1.1.0`, routine session recovery after Herdr restarts, machine restarts, or changed terminal IDs is **automatic**:
+
+- On `phaseherd resume` (and startup/missing-session detection), PhaseHerd inspects Herdr workspaces, panes, live agents, and `agent_session` IDs.
+- Healthy or renamed/rebound live sessions (including OpenCode workers whose `terminal_id` changed and `name` cleared) are reconnected **without restarting them**, and their `sessionId` is captured for future resume.
+- Dead agent panes that came back as idle bare shells (e.g., Codex panes after a Herdr restart) are restarted in-place inside their existing pane with preserved `CODEX_HOME` and commit provenance env vars — avoiding duplicate tabs.
+- Unused escalated agents are retired rather than duplicated on the same worktree.
+- Manual `phaseherd recover rebind <agent>` and `phaseherd recover recover-agents` remain available for advanced debugging, but are not required during normal operation.
+
+### Global Controls
+
+- `phaseherd pause` — stops dispatching new work, interrupts/drains executing agents, and reports `pausing` until all managed executions confirm stopped (`paused`).
+- `phaseherd stop` — safely stops the controller and project execution, preserves all checkpoints/worktrees, updates `team-status.json`, and exits cleanly (`stopping` -> `stopped`). Never claims all agents stopped while some are still executing.
+- `phaseherd resume` — clears pause/stop state, reconciles the team automatically, and continues from the latest verified checkpoint.
+
+### Upgrading from `v1.0.x` to `v1.1.0`
+
+1. Stop the active `v1.0.x` controller safely (`phaseherd pause`, wait until agents are idle, stop the controller process). Do NOT delete worktrees, SQLite databases, or `profiles.json`.
+2. Install `v1.1.0` using `install/install.ps1 -Version 1.1.0 -SkipInit -SkipDoctor` (Windows) or `install/install.sh --version 1.1.0 --skip-init --skip-doctor` (POSIX).
+3. Verify version: `phaseherd --version` (expects `1.1.0`).
+4. Run `phaseherd resume` in the project directory (NEVER `start --new`). PhaseHerd backs up SQLite (`before-kit-upgrade-<seq>`), upgrades `s.kit` and `manifest.json` in place, reconciles all live/missing Herdr sessions automatically, and preserves run ID, approved phases, candidate SHAs, worktrees, checkpoints, reports, and account profiles.

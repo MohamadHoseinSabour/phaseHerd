@@ -5,17 +5,20 @@ import { runConfigure } from './configure.mjs';
 import {
   enqueueControl,
   initProject,
+  leadRequestCommand,
+  pauseWorkflow,
   planUpgrade,
   reopenPhaseCommand,
   runDashboard,
   runUninstall,
   showStatus,
   startWorkflow,
+  stopWorkflow,
 } from './lifecycle.mjs';
 import { providerCapabilitiesSummary } from './providers/index.mjs';
 
-const VALUE_FLAGS = ['preset', 'config', 'export', 'import', 'import-v3', 'project', 'target'];
-const RECOVER_ACTIONS = ['retry', 'rebind', 'verify-retry', 'lead-consult', 'escalate-task', 'replan-task', 'reopen-phase'];
+const VALUE_FLAGS = ['preset', 'config', 'export', 'import', 'import-v3', 'project', 'target', 'reason', 'note', 'category', 'priority'];
+const RECOVER_ACTIONS = ['retry', 'rebind', 'recover-agents', 'verify-retry', 'lead-consult', 'escalate-task', 'replan-task', 'reopen-phase'];
 const TARGET_REQUIRED_ACTIONS = ['retry', 'rebind', 'verify-retry', 'escalate-task', 'replan-task', 'reopen-phase'];
 
 function parseFlags(args) {
@@ -63,11 +66,13 @@ Commands:
   configure                 Interactive setup, presets, export/import, or V3 config migration
   start [--check|--new]     Auto-launch Herdr if needed, preflight, and start controller
   launch                    Initialize (if needed), auto-launch Herdr, and start controller
-  status                    Show current run stage, phase, quota, jobs, and commands
-  pause                     Queue a soft pause request for the active controller
-  resume                    Clear pause flag and resume the controller
-  retry <job-id>            Queue targeted retry for an idle, unaccepted job
-  recover <action> <target> Recovery: retry | rebind | verify-retry | lead-consult | escalate-task | replan-task | reopen-phase
+  status                    Show current operational state, progress, agents, quota, and jobs
+  pause                     Safely pause the entire project execution
+  stop                      Safely stop the controller and project execution (preserves state)
+  resume                    Restore team sessions automatically and continue from checkpoint
+  lead-request <action>     Validated Tech Lead bridge request (status, pause, resume, stop, etc.)
+  retry <job-id>            Advanced: queue targeted retry for an idle, unaccepted job
+  recover <action> <target> Advanced: retry | rebind | recover-agents | verify-retry | lead-consult | escalate-task | replan-task | reopen-phase
   dashboard                 Launch the localhost-only management dashboard
   update                    Show safe upgrade plan preserving config, DB, worktrees, checkpoints
   uninstall                 Safely remove PhaseHerd metadata (never touches source code)
@@ -166,7 +171,11 @@ export async function main(argv = process.argv.slice(2)) {
       return;
 
     case 'pause':
-      enqueueControl({ projectDir, action: 'pause' });
+      pauseWorkflow({ projectDir });
+      return;
+
+    case 'stop':
+      stopWorkflow({ projectDir });
       return;
 
     case 'resume':
@@ -176,6 +185,21 @@ export async function main(argv = process.argv.slice(2)) {
         await startWorkflow({ projectDir, resume: true });
       }
       return;
+
+    case 'lead-request': {
+      const action = positionals[0];
+      if (!action || !action.trim()) throw Error('Usage: phaseherd lead-request <action> [--target <id>] [--reason <text>] [--note <text>]');
+      leadRequestCommand({
+        projectDir,
+        action: action.trim(),
+        target: positionals[1] || (typeof flags.target === 'string' ? flags.target : null),
+        reason: typeof flags.reason === 'string' ? flags.reason : '',
+        note: typeof flags.note === 'string' ? flags.note : '',
+        category: typeof flags.category === 'string' ? flags.category : null,
+        priorityOrder: typeof flags.priority === 'string' ? flags.priority.split(',').map((x) => x.trim()).filter(Boolean) : null,
+      });
+      return;
+    }
 
     case 'retry': {
       const jobId = positionals[0] || (typeof flags.target === 'string' ? flags.target : null);

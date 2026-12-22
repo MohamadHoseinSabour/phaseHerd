@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWrite, clean, git, head, sleep } from './core.mjs';
-import { herdrCall, herdrExec, listAgents, liveFor, ready } from './herdr.mjs';
+import { herdrCall, herdrExec, listAgents, liveFor, ready, captureSessionId } from './herdr.mjs';
 import { getProvider } from './providers/index.mjs';
 import { loadProfiles, resolveRoleProfile } from './config.mjs';
 
@@ -76,8 +76,13 @@ export function projection(s) {
       cwd: a.cwd,
       branch: a.branch || null,
       provision: a.provision,
+      liveStatus: a.liveStatus || null,
+      sessionId: a.sessionId || null,
     })),
     rolesDir: path.join(s.kit, 'roles'),
+    teamStatus: path.join(s.stateDir, 'team-status.json'),
+    leadRequestsDir: path.join(s.stateDir, 'lead-requests'),
+    leadResponsesDir: path.join(s.stateDir, 'lead-responses'),
   });
 }
 
@@ -117,9 +122,10 @@ export async function provision(s, a, save, { rebind = false, rotate = false } =
     if (l?.terminal_id) {
       if (l.name !== a.name) await renameAgentWithRetry(a.paneId, a.name);
       a.terminalId = l.terminal_id;
+      captureSessionId(a, l);
       a.provision = 'started';
       delete a.reprofilePending;
-      save('agent-recognized', { agent: a.name });
+      save('agent-recognized', { agent: a.name, sessionId: a.sessionId || null });
       projection(s);
       return;
     }
@@ -179,9 +185,10 @@ export async function provision(s, a, save, { rebind = false, rotate = false } =
     if (l?.terminal_id) {
       if (l.name !== a.name) await renameAgentWithRetry(a.paneId, a.name);
       a.terminalId = l.terminal_id;
+      captureSessionId(a, l);
       a.provision = 'started';
       delete a.reprofilePending;
-      save('agent-recognized', { agent: a.name });
+      save('agent-recognized', { agent: a.name, sessionId: a.sessionId || null });
       projection(s);
       return;
     }
@@ -203,7 +210,7 @@ async function renameAgentWithRetry(paneId, newName) {
   throw lastErr;
 }
 
-function resumeCommandOrDefault(a) {
+export function resumeCommandOrDefault(a) {
   if (a.sessionId) {
     const adapter = getProvider(a.provider);
     if (adapter && typeof adapter.buildResumeCommand === 'function') {

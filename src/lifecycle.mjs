@@ -23,14 +23,16 @@ import {
   globalStateRoot,
   projectStateRoot,
 } from './store.mjs';
-import { detectHerdr, ensureHerdrRunning, integrationStatus } from './herdr.mjs';
+import { detectHerdr, ensureHerdrRunning, integrationStatus, listAgents, liveFor } from './herdr.mjs';
 import { getProvider } from './providers/index.mjs';
 import { collectQuotaTargets, evaluateQuotaGate, probeQuotas } from './quota.mjs';
 import { initialAgents, projection } from './provision.mjs';
+import { resetReconcileBackoff } from './reconcile.mjs';
+import { submitLeadRequestFile, teamStatusPath, writeTeamStatusSnapshot } from './lead-bridge.mjs';
 import { engine } from './engine.mjs';
 import { runConfigure } from './configure.mjs';
 import { dashboard } from './dashboard.mjs';
-import { classifyBlocker, reopenPhaseTransactional, summarizeRunStatus } from './recovery.mjs';
+import { classifyBlocker, reopenPhaseTransactional, summarizeOperationalState, summarizeRunStatus } from './recovery.mjs';
 
 export function openCurrentStore(projectDir) {
   const pointer = currentPointerPath(projectDir);
@@ -180,6 +182,11 @@ export async function startWorkflow({ projectDir = process.cwd(), checkOnly = fa
       }
       if (resume) {
         s.manualPause = false;
+        s.stopRequested = false;
+        delete s.controlStatus;
+        if (s.quotaState?.recoveredReady) delete s.quotaState;
+        if (s.providerBackoff) delete s.providerBackoff;
+        resetReconcileBackoff(s);
         db.save(s, 'explicit-resume');
       }
     } else {
@@ -242,7 +249,7 @@ export async function startWorkflow({ projectDir = process.cwd(), checkOnly = fa
         console.log(`  phaseherd recover reopen-phase ${curPhase}`);
       }
     }
-    await engine(db, s, cfg, { profiles });
+    await engine(db, s, cfg, { profiles, forceReconcile: Boolean(resume) });
   } finally {
     db?.close();
     release();
@@ -253,16 +260,20 @@ export function showStatus({ projectDir = process.cwd() } = {}) {
   const db = openCurrentStore(projectDir);
   try {
     const s = db.load();
+    const status = summarizeRunStatus(s);
     console.log(JSON.stringify({
       runId: s.runId,
       stage: s.stage,
-      status: summarizeRunStatus(s),
+      operationalState: status.operationalState,
+      status,
+      controlStatus: s.controlStatus || null,
       phase: s.roadmap?.[s.phaseIndex] || null,
       revision: s.revision ?? null,
       candidate: s.candidate || null,
       approved: s.phases,
       paused: s.paused,
       manualPause: s.manualPause,
+      stopRequested: Boolean(s.stopRequested),
       leadAttention: s.leadAttention || null,
       reviewLimit: s.reviewLimit || null,
       reviewRoundExtensions: s.reviewRoundExtensions || {},
@@ -276,8 +287,26 @@ export function showStatus({ projectDir = process.cwd() } = {}) {
       })),
       replan: s.replanRequest || s.replan || null,
       scopeReplans: (s.replanHistory || []).map((h) => ({ phase: h.phase, number: h.number, target: h.target, source: h.source, planJob: h.planJob })),
+      lastReconcile: s.lastReconcile || null,
+      quotaState: s.quotaState || null,
       quota: s.quota,
+      pendingAuthorizations: (s.pendingAuthorizations || []).filter((p) => p.status === 'pending'),
+      grantedAuthorizations: (s.grantedAuthorizations || []).filter((g) => g.active !== false),
+      requirementUpdates: s.requirementUpdates || [],
+      teamStatusPath: teamStatusPath(s.stateDir),
       heartbeat: db.heartbeat(),
+      agents: (s.agents || []).map((a) => ({
+        name: a.name,
+        role: a.role,
+        provider: a.provider,
+        profileId: a.profileId,
+        model: a.model,
+        effort: a.effort,
+        provision: a.provision,
+        liveStatus: a.liveStatus || 'unverified',
+        sessionId: a.sessionId || null,
+        worktree: a.cwd,
+      })),
       jobs: Object.values(s.jobs || {}).map((j) => ({
         id: j.id,
         kind: j.kind,
@@ -297,19 +326,7 @@ export function showStatus({ projectDir = process.cwd() } = {}) {
   }
 }
 
-export function enqueueControl({ projectDir = process.cwd(), action, target = null } = {}) {
-  const db = openCurrentStore(projectDir);
-  try {
-    const id = db.enqueue(action, target);
-    console.log(`Queued control command '${action}'${target ? ` for '${target}'` : ''}: ${id}`);
-    return id;
-  } finally {
-    db.close();
-  }
-}
-
-export function reopenPhaseCommand({ projectDir = process.cwd(), phase } = {}) {
-  const cfg = loadProjectConfig(projectDir);
+export function withProjectLockOrQueue(projectDir, action, target, offlineFn) {
   const pointer = currentPointerPath(projectDir);
   must(fs.existsSync(pointer), `No PhaseHerd run found for ${projectDir}. Run: phaseherd start`);
   const p = readJson(pointer);
@@ -330,28 +347,162 @@ export function reopenPhaseCommand({ projectDir = process.cwd(), phase } = {}) {
   const db = new Store(p.stateDir);
   try {
     if (liveController) {
-      const id = db.enqueue('reopen-phase', phase);
-      console.log(`Active controller detected; queued 'reopen-phase' for '${phase}': ${id}`);
-      return { queued: true, commandId: id, phase };
+      const id = db.enqueue(action, target);
+      return { queued: true, commandId: id, action, target, stateDir: p.stateDir };
     }
-    const s = db.load();
-    must(s?.version === 3 || s?.version === 4, `Unsupported run state version: ${s?.version}`);
-    const res = reopenPhaseTransactional(db, s, cfg, phase, { source: 'operator', verifyGit: true });
-    projection(s);
-    console.log(`Reopened run '${s.runId}' at phase '${res.phase}' (r${res.previousRevision} -> r${res.newRevision}, effective maxReviewRounds=${res.effectiveMaxReviewRounds}).`);
-    console.log(`  Next stage: ${res.stage}${res.fastFix ? ' (Fast Fix)' : ' (Strategist PLAN)'}`);
-    console.log(`  Candidate preserved: ${res.candidate}`);
-    console.log(`  Phase base preserved: ${res.phaseBase}`);
-    console.log(`  Recovered findings: ${res.findingsCount}`);
-    console.log(`  SQLite backup: ${res.backupPath}`);
-    if (res.archiveDir) console.log(`  Archived final artifacts: ${res.archiveDir}`);
-    if (res.archivedJobKey) console.log(`  Archived final job: ${res.archivedJobKey}`);
-    console.log(`\nNext step:\n  phaseherd resume`);
-    return res;
+    return offlineFn(db, p);
   } finally {
     db.close();
     releaseLock?.();
   }
+}
+
+function checkExecutingHerdrAgents(s) {
+  try {
+    const ls = listAgents();
+    return (s.agents || [])
+      .filter((a) => a.mode !== 'headless' && liveFor(a, ls)?.agent_status === 'working')
+      .map((a) => a.name);
+  } catch {
+    return [];
+  }
+}
+
+export function pauseWorkflow({ projectDir = process.cwd() } = {}) {
+  const res = withProjectLockOrQueue(projectDir, 'pause', null, (db) => {
+    const s = db.load();
+    const stillExecuting = checkExecutingHerdrAgents(s);
+    s.manualPause = true;
+    s.stopRequested = false;
+    s.controlStatus = {
+      requested: 'pause',
+      requestedAt: Date.now(),
+      completed: stillExecuting.length === 0,
+      completedAt: stillExecuting.length === 0 ? Date.now() : null,
+      stillExecuting,
+    };
+    s.paused = stillExecuting.length === 0
+      ? 'Paused safely (offline). Resume via: phaseherd resume'
+      : `Pause recorded; agents still executing: ${stillExecuting.join(', ')}`;
+    db.save(s, 'user-pause-offline', { stillExecuting });
+    try { writeTeamStatusSnapshot(s, db, summarizeOperationalState(s), null); } catch {}
+    return { queued: false, completed: stillExecuting.length === 0, stillExecuting };
+  });
+  if (res.queued) {
+    console.log(`Queued pause command for active controller: ${res.commandId}`);
+  } else if (res.completed) {
+    console.log('Paused safely; no managed agents are executing.');
+  } else {
+    console.log(`Pause recorded, but these agents are still executing: ${res.stillExecuting.join(', ')}`);
+  }
+  return res;
+}
+
+export function stopWorkflow({ projectDir = process.cwd() } = {}) {
+  const res = withProjectLockOrQueue(projectDir, 'stop', null, (db) => {
+    const s = db.load();
+    const stillExecuting = checkExecutingHerdrAgents(s);
+    s.stopRequested = true;
+    s.manualPause = true;
+    s.stopRequestedAt = Date.now();
+    s.controlStatus = {
+      requested: 'stop',
+      requestedAt: Date.now(),
+      completed: stillExecuting.length === 0,
+      completedAt: stillExecuting.length === 0 ? Date.now() : null,
+      stillExecuting,
+    };
+    s.paused = stillExecuting.length === 0
+      ? 'Stopped safely (offline); recoverable state preserved.'
+      : `Stop recorded; agents still executing: ${stillExecuting.join(', ')}`;
+    db.save(s, 'user-stop-offline', { stillExecuting });
+    try { writeTeamStatusSnapshot(s, db, summarizeOperationalState(s), null); } catch {}
+    return { queued: false, completed: stillExecuting.length === 0, stillExecuting };
+  });
+  if (res.queued) {
+    console.log(`Queued global stop command for active controller: ${res.commandId}`);
+  } else if (res.completed) {
+    console.log('Stopped safely; all recoverable state preserved and no managed agents are executing.');
+  } else {
+    console.log(`Stop recorded, but these agents are still executing: ${res.stillExecuting.join(', ')}`);
+  }
+  return res;
+}
+
+export function leadRequestCommand({
+  projectDir = process.cwd(),
+  action,
+  target = null,
+  reason = '',
+  note = '',
+  category = null,
+  priorityOrder = null,
+  options = null,
+} = {}) {
+  const pointer = currentPointerPath(projectDir);
+  must(fs.existsSync(pointer), `No PhaseHerd run found for ${projectDir}. Run: phaseherd start`);
+  const p = readJson(pointer);
+  must(normalizePathCmp(p.project) === normalizePathCmp(projectDir), 'Run pointer project path mismatch');
+
+  if (action === 'status') {
+    const db = new Store(p.stateDir);
+    try {
+      const s = db.load();
+      const snap = writeTeamStatusSnapshot(s, db, summarizeOperationalState(s), null);
+      console.log(JSON.stringify(snap, null, 2));
+      return snap;
+    } finally {
+      db.close();
+    }
+  }
+  const submitted = submitLeadRequestFile(p.stateDir, {
+    action,
+    target,
+    reason,
+    note,
+    category,
+    priorityOrder,
+    options,
+  });
+  console.log(`Submitted validated Lead request '${submitted.request.action}' (${submitted.request.id})`);
+  return submitted;
+}
+
+export function enqueueControl({ projectDir = process.cwd(), action, target = null } = {}) {
+  const db = openCurrentStore(projectDir);
+  try {
+    const id = db.enqueue(action, target);
+    console.log(`Queued control command '${action}'${target ? ` for '${target}'` : ''}: ${id}`);
+    return id;
+  } finally {
+    db.close();
+  }
+}
+
+export function reopenPhaseCommand({ projectDir = process.cwd(), phase } = {}) {
+  const cfg = loadProjectConfig(projectDir);
+  const res = withProjectLockOrQueue(projectDir, 'reopen-phase', phase, (db) => {
+    const s = db.load();
+    must(s?.version === 3 || s?.version === 4, `Unsupported run state version: ${s?.version}`);
+    const out = reopenPhaseTransactional(db, s, cfg, phase, { source: 'operator', verifyGit: true });
+    projection(s);
+    try { writeTeamStatusSnapshot(s, db, summarizeOperationalState(s), cfg); } catch {}
+    return { queued: false, runId: s.runId, ...out };
+  });
+  if (res.queued) {
+    console.log(`Active controller detected; queued 'reopen-phase' for '${phase}': ${res.commandId}`);
+    return res;
+  }
+  console.log(`Reopened run '${res.runId}' at phase '${res.phase}' (r${res.previousRevision} -> r${res.newRevision}, effective maxReviewRounds=${res.effectiveMaxReviewRounds}).`);
+  console.log(`  Next stage: ${res.stage}${res.fastFix ? ' (Fast Fix)' : ' (Strategist PLAN)'}`);
+  console.log(`  Candidate preserved: ${res.candidate}`);
+  console.log(`  Phase base preserved: ${res.phaseBase}`);
+  console.log(`  Recovered findings: ${res.findingsCount}`);
+  console.log(`  SQLite backup: ${res.backupPath}`);
+  if (res.archiveDir) console.log(`  Archived final artifacts: ${res.archiveDir}`);
+  if (res.archivedJobKey) console.log(`  Archived final job: ${res.archivedJobKey}`);
+  console.log(`\nNext step:\n  phaseherd resume`);
+  return res;
 }
 
 export async function runDashboard({ projectDir = process.cwd() } = {}) {

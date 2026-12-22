@@ -18,7 +18,7 @@ try {
   const notified = new Set();
   for (;;) {
     const s = db.load();
-    if (!s || s.stage === 'COMPLETE') break;
+    if (!s || s.stage === 'COMPLETE' || s.stopRequested) break;
     const beat = db.heartbeat() || s.heartbeat || 0;
     const stale = Date.now() - beat > 180000;
     if (!stale) notified.clear();

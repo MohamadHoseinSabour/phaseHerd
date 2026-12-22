@@ -1,11 +1,22 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { atomicWrite, clean, git, head, must, readJson, resolveBin, sleep, spawnArgsFor } from './core.mjs';
-import { herdrExec, listAgents, liveFor, ready, readVisible, sendPrompt, sendSoftInterrupt } from './herdr.mjs';
-import { evaluateQuotaGate, probeQuotas } from './quota.mjs';
+import { captureSessionId, herdrExec, listAgents, liveFor, ready, readVisible, sendPrompt, sendSoftInterrupt } from './herdr.mjs';
+import { evaluateQuotaGate, formatQuotaBlockers, probeQuotas } from './quota.mjs';
 import { buildFastFixPlan, phasePlan, reviewSlices, roadmap, scoped, shaOK, str } from './plan.mjs';
 import { createEscalationAgent, createWorker, ensureTree, projection, provision, reprofileWorker } from './provision.mjs';
+import { reconcileTeam, resetReconcileBackoff } from './reconcile.mjs';
+import {
+  applyPriorityReorder,
+  archiveLeadRequest,
+  readPendingLeadRequests,
+  recordAuthorizationRequest,
+  resolveAuthorization,
+  validateLeadRequest,
+  writeTeamStatusSnapshot,
+} from './lead-bridge.mjs';
 import { newDuplicates, refreshMemoryIncremental } from './memory.mjs';
 import { getProvider } from './providers/index.mjs';
 import { parseContext } from './context.mjs';
@@ -21,6 +32,7 @@ import {
   requestScopeReplan,
   sameWorktree,
   snapshotUnfinished,
+  summarizeOperationalState,
   validateRecoveryPlan,
 } from './recovery.mjs';
 
@@ -102,7 +114,12 @@ export async function engine(store, s, cfg, opts = {}) {
   const pollSec = cfg.quota?.pollSeconds ?? 30;
   const reportLang = cfg.reportLanguage || 'en';
 
-  const save = (ev, d = {}) => store.save(s, ev, d);
+  const save = (ev, d = {}) => {
+    store.save(s, ev, d);
+    try {
+      writeTeamStatusSnapshot(s, store, summarizeOperationalState(s), cfg);
+    } catch {}
+  };
   const move = (stage) => {
     s.stage = stage;
     s.paused = null;
@@ -194,9 +211,61 @@ export async function engine(store, s, cfg, opts = {}) {
     return cachedQuota;
   }
 
-  function interrupts(ls, why) {
-    s.interrupts ??= {};
+  function activeExecutingAgents(ls, { includeLeadWithoutJob = false } = {}) {
+    const out = [];
     for (const a of s.agents) {
+      if (a.mode === 'headless') {
+        const proc = headlessProcs.get(a.name);
+        if (proc && !proc.exited) out.push(a.name);
+        continue;
+      }
+      const l = lookup(a, ls);
+      if (l?.agent_status !== 'working') continue;
+      if (a.role === 'lead' && !includeLeadWithoutJob) {
+        const hasLeadJob = Object.values(s.jobs || {}).some(
+          (j) => j.agent === a.name && ['intent', 'sent'].includes(j.status) && ['intro', 'advice', 'final'].includes(j.kind)
+        );
+        if (!hasLeadJob) continue;
+      }
+      out.push(a.name);
+    }
+    return out;
+  }
+
+  function updateControlDrain(ls, requested) {
+    const stillExecuting = activeExecutingAgents(ls, { includeLeadWithoutJob: false });
+    const prev = s.controlStatus;
+    const completed = stillExecuting.length === 0;
+    const next = {
+      requested,
+      requestedAt: prev?.requested === requested ? prev.requestedAt : Date.now(),
+      completed,
+      completedAt: completed ? (prev?.completed ? prev.completedAt : Date.now()) : null,
+      stillExecuting,
+    };
+    const changed =
+      !prev ||
+      prev.requested !== next.requested ||
+      prev.completed !== next.completed ||
+      JSON.stringify(prev.stillExecuting) !== JSON.stringify(next.stillExecuting);
+    if (changed) {
+      s.controlStatus = next;
+      save(completed ? `${requested}-completed` : `${requested}-draining`, { stillExecuting });
+    }
+    return next;
+  }
+
+  function interrupts(ls, why, { onlyAccountKeys = null, skipIdleLead = true } = {}) {
+    s.interrupts ??= {};
+    const acctFilter = Array.isArray(onlyAccountKeys) && onlyAccountKeys.length ? new Set(onlyAccountKeys) : null;
+    for (const a of s.agents) {
+      if (acctFilter && !acctFilter.has(a.accountKey)) continue;
+      if (skipIdleLead && a.role === 'lead') {
+        const hasLeadJob = Object.values(s.jobs || {}).some(
+          (j) => j.agent === a.name && ['intent', 'sent'].includes(j.status) && ['intro', 'advice', 'final'].includes(j.kind)
+        );
+        if (!hasLeadJob) continue;
+      }
       if (a.mode === 'headless') {
         const proc = headlessProcs.get(a.name);
         if (proc && !proc.exited && !s.interrupts[a.name]) {
@@ -225,24 +294,113 @@ export async function engine(store, s, cfg, opts = {}) {
     }
   }
 
+  let blockedAccountKeys = new Set();
+
   async function gate(ls) {
     const rows = await quotas();
+    const onExhausted = cfg.quota?.onExhausted || 'pause_all';
+    const autoResume = Boolean(cfg.quota?.autoResume);
+
+    if (s.stopRequested) {
+      interrupts(ls, 'user stop');
+      const drain = updateControlDrain(ls, 'stop');
+      note(
+        drain.completed
+          ? 'Stop completed safely; recoverable state preserved.'
+          : `Stopping project; still executing: ${drain.stillExecuting.join(', ')}`
+      );
+      return false;
+    }
     if (s.manualPause) {
       interrupts(ls, 'user pause');
-      note('Manually paused; resume via CLI or dashboard.');
+      const drain = updateControlDrain(ls, 'pause');
+      note(
+        drain.completed
+          ? 'Manually paused; all managed executions stopped. Resume via CLI, dashboard, or Tech Lead.'
+          : `Pausing project; still executing: ${drain.stillExecuting.join(', ')}`
+      );
       return false;
     }
+    if (s.controlStatus) {
+      delete s.controlStatus;
+    }
+
     const stopCheck = evaluateQuotaGate(rows, stopPct, quotaPolicy);
     if (!stopCheck.allowed) {
+      const blocked = stopCheck.blockedAccounts || [];
+      blockedAccountKeys = new Set(blocked.map((b) => b.accountKey));
+      const summary = formatQuotaBlockers(blocked) || stopCheck.reason;
+      const alreadySame =
+        s.quotaState?.status === 'exhausted' &&
+        JSON.stringify((s.quotaState.blockedAccounts || []).map((b) => b.accountKey).sort()) ===
+          JSON.stringify([...blockedAccountKeys].sort());
+      if (!alreadySame) {
+        s.quotaState = {
+          status: 'exhausted',
+          onExhausted,
+          blockedAccounts: blocked,
+          since: new Date().toISOString(),
+          autoResumeEligible: autoResume,
+          recoveredReady: false,
+        };
+        save('quota-paused', { onExhausted, blockedAccounts: blocked.map((b) => ({ accountKey: b.accountKey, remaining: b.remaining, resetAt: b.resetAt })) });
+      }
+      if (onExhausted === 'continue_independent') {
+        const affected = [...blockedAccountKeys];
+        interrupts(ls, 'quota low on shared account', { onlyAccountKeys: affected });
+        note(`Account quota exhausted (${summary}); holding affected accounts while independent healthy accounts continue.`);
+        return true;
+      }
+      if (onExhausted === 'wait_provider') {
+        interrupts(ls, 'quota low on affected provider', { onlyAccountKeys: [...blockedAccountKeys] });
+        note(`Waiting for quota recovery (${summary}); affected provider paused.`);
+        return false;
+      }
       interrupts(ls, 'quota low or unavailable');
-      note(`Quota low or unknown (${stopCheck.reason}); no dispatch, soft stop requested.`);
+      note(`Quota low or unknown (${summary}); no dispatch, soft stop requested.`);
       return false;
     }
+
+    blockedAccountKeys = new Set();
     const dispatchCheck = evaluateQuotaGate(rows, dispatchPct, quotaPolicy);
     if (!dispatchCheck.allowed) {
+      const blocked = dispatchCheck.blockedAccounts || [];
+      blockedAccountKeys = new Set(blocked.map((b) => b.accountKey));
+      s.quotaState = {
+        status: 'reserve',
+        onExhausted,
+        blockedAccounts: blocked,
+        since: s.quotaState?.status === 'reserve' ? s.quotaState.since : new Date().toISOString(),
+        autoResumeEligible: autoResume,
+        recoveredReady: false,
+      };
+      if (onExhausted === 'continue_independent') {
+        note(`Quota reserve buffer active for some accounts (${dispatchCheck.reason}); independent healthy accounts may continue.`);
+        return true;
+      }
       note(`Quota reserve buffer active (${dispatchCheck.reason}): no new dispatch.`);
       return false;
     }
+
+    if (s.quotaState?.status === 'exhausted') {
+      if (autoResume) {
+        delete s.quotaState;
+        s.paused = null;
+        save('quota-auto-resumed');
+      } else {
+        if (!s.quotaState.recoveredReady) {
+          s.quotaState.recoveredReady = true;
+          save('quota-recovered-waiting-resume');
+        }
+        note('Account quota has recovered above dispatch threshold. Resume via CLI, dashboard, or Tech Lead to continue.');
+        return false;
+      }
+    } else if (s.quotaState?.status === 'reserve') {
+      delete s.quotaState;
+      s.paused = null;
+      save('reserve-restored');
+    }
+
     if (Object.keys(s.interrupts || {}).length) {
       s.interrupts = {};
       save('reserve-restored');
@@ -361,6 +519,10 @@ export async function engine(store, s, cfg, opts = {}) {
       return false;
     }
     if (!(await gate(ls))) return false;
+    if (blockedAccountKeys.has(a.accountKey)) {
+      issue(j, `Account quota unavailable for ${a.label} (${a.accountKey}); waiting for recovery`, 'quota');
+      return false;
+    }
     j.attempt++;
     j.sentAt = Date.now();
     j.status = 'intent';
@@ -557,7 +719,49 @@ export async function engine(store, s, cfg, opts = {}) {
         canRequestScopeReplan(s, cfg) &&
         detectScopeConflict(j, readReport(j), s.protectedPaths || []);
       if (j.attempt >= 1 + cfg.maxRetries && !scopeReplanEligible) {
-        note(`Retry limit reached for ${j.id}`);
+        const sig = createHash('sha256')
+          .update(`${j.id}|${j.attempt}|${j.issue || ''}|${j.issueKind || ''}`)
+          .digest('hex')
+          .slice(0, 16);
+        if (j.exhaustedSig === sig) {
+          continue;
+        }
+        j.exhaustedSig = sig;
+        save('retry-limit-reached', { id: j.id, attempt: j.attempt, signature: sig });
+        // Escalate once to Tech Lead advice for unresolved failures before asking the owner.
+        const lead = role('lead');
+        if (lead && !j.leadExhaustedAdviceId) {
+          const aid = `${j.id}-exhausted-lead-a${j.attempt}`;
+          const busyLead = Object.values(s.jobs).some((k) => k.agent === lead.name && k.id !== aid && ['sent', 'intent'].includes(k.status));
+          if (!busyLead) {
+            const lj = createJob(
+              aid,
+              'advice',
+              lead,
+              j.inputSha,
+              `Job ${j.id} reached its retry cap (${j.attempt} attempts) with issue: ${j.issue}. Review the failure evidence read-only and advise the owner concisely without modifying source or state. Return RETRY only if a genuinely new safe fix exists, ESCALATE/MANUAL to wait for owner guidance.`,
+              { target: j.id }
+            );
+            j.leadExhaustedAdviceId = aid;
+            save('lead-exhausted-escalation', { id: j.id, adviceJob: aid });
+            await progress(
+              lj,
+              ls,
+              (rep) => must(rep.status === 'DONE' && ['RETRY', 'WAIT', 'ESCALATE', 'MANUAL'].includes(rep.decision) && str(rep.reason) && typeof rep.advice === 'string', 'Invalid lead advice'),
+              true
+            );
+            return;
+          }
+        }
+        recordAuthorizationRequest(s, {
+          category: 'owner_decision',
+          target: j.id,
+          reason: `Job ${j.id} reached retry limit (${j.attempt} attempts): ${j.issue}`,
+          options: ['Replan task', 'Retry once more', 'Keep paused'],
+          source: 'controller',
+        });
+        save('awaiting-owner-decision', { id: j.id, reason: j.issue });
+        note(`Recoverable wait: ${j.id} reached retry limit (${j.attempt} attempts). Preserved state; awaiting Tech Lead/owner decision.`);
         continue;
       }
       // Deterministic first-idle retry: save a Supervisor LLM turn on a clean first idle exit with no report.
@@ -693,11 +897,73 @@ export async function engine(store, s, cfg, opts = {}) {
       try {
         if (c.action === 'pause') {
           s.manualPause = true;
+          s.stopRequested = false;
+          s.controlStatus = { requested: 'pause', requestedAt: Date.now(), completed: false, completedAt: null, stillExecuting: activeExecutingAgents(ls) };
           save('user-pause');
           interrupts(ls, 'user pause');
+          updateControlDrain(listAgents(), 'pause');
+          result = s.controlStatus.completed
+            ? 'Paused; all managed executions stopped'
+            : `Pausing; still executing: ${s.controlStatus.stillExecuting.join(', ')}`;
+        } else if (c.action === 'stop') {
+          s.stopRequested = true;
+          s.manualPause = true;
+          s.controlStatus = { requested: 'stop', requestedAt: Date.now(), completed: false, completedAt: null, stillExecuting: activeExecutingAgents(ls) };
+          save('user-stop');
+          interrupts(ls, 'user stop');
+          updateControlDrain(listAgents(), 'stop');
+          result = s.controlStatus.completed
+            ? 'Stopped; all managed executions stopped'
+            : `Stopping; still executing: ${s.controlStatus.stillExecuting.join(', ')}`;
         } else if (c.action === 'resume') {
           s.manualPause = false;
+          s.stopRequested = false;
+          delete s.controlStatus;
+          if (s.quotaState?.recoveredReady) delete s.quotaState;
+          if (s.providerBackoff) delete s.providerBackoff;
+          s.paused = null;
+          resetReconcileBackoff(s);
           save('user-resume');
+          if (cfg.autoReconcile !== false && s.stage !== 'PROVISION' && s.stage !== 'COMPLETE') {
+            s.reconciling = true;
+            save('reconcile-started', { trigger: 'resume' });
+            try {
+              const rec = await reconcileTeam(s, cfg, save, {
+                allowRestart: true,
+                force: true,
+                pollAttempts: opts.reconcilePollAttempts ?? 15,
+                pollDelayMs: opts.reconcilePollDelayMs ?? 1000,
+              });
+              result = `Resumed (reconnected=${rec.reconnected.length}, restarted=${rec.restarted.length}, failed=${rec.failed.length})`;
+            } finally {
+              delete s.reconciling;
+              save('reconcile-finished', { trigger: 'resume' });
+            }
+          }
+        } else if (c.action === 'recover-agents') {
+          resetReconcileBackoff(s);
+          s.reconciling = true;
+          save('reconcile-started', { trigger: 'command' });
+          try {
+            const rec = await reconcileTeam(s, cfg, save, {
+              allowRestart: true,
+              force: true,
+              pollAttempts: opts.reconcilePollAttempts ?? 15,
+              pollDelayMs: opts.reconcilePollDelayMs ?? 1000,
+            });
+            result = `Reconciled (healthy=${rec.healthy.length}, reconnected=${rec.reconnected.length}, restarted=${rec.restarted.length}, failed=${rec.failed.length})`;
+          } finally {
+            delete s.reconciling;
+            save('reconcile-finished', { trigger: 'command' });
+          }
+        } else if (c.action === 'approve-auth') {
+          const resolved = resolveAuthorization(s, c.target, 'approve', { by: 'owner' });
+          save('authorization-approved', { id: resolved.id, category: resolved.category, scope: resolved.target });
+          result = `Approved ${resolved.id}`;
+        } else if (c.action === 'deny-auth') {
+          const resolved = resolveAuthorization(s, c.target, 'deny', { by: 'owner' });
+          save('authorization-denied', { id: resolved.id, category: resolved.category, scope: resolved.target });
+          result = `Denied ${resolved.id}`;
         } else if (c.action === 'lead-consult') {
           must(await gate(ls), 'Quota/paused gate not met');
           s.leadConsultUntil = Date.now() + cfg.leadConsultMinutes * 60000;
@@ -778,6 +1044,115 @@ export async function engine(store, s, cfg, opts = {}) {
     }
   }
 
+  async function processLeadRequests(ls) {
+    const pending = readPendingLeadRequests(dir);
+    if (!pending.length) return;
+    s.handledLeadRequests ??= [];
+    for (const item of pending) {
+      let response;
+      try {
+        must(!item.error, `Unreadable Lead request: ${item.error}`);
+        const req = validateLeadRequest(item.data);
+        if (s.handledLeadRequests.includes(req.id)) {
+          response = { id: req.id, ok: true, status: 'duplicate', result: 'Already handled', at: new Date().toISOString() };
+          archiveLeadRequest(dir, item, response);
+          continue;
+        }
+        let result = 'OK';
+        if (req.action === 'status') {
+          const snap = writeTeamStatusSnapshot(s, store, summarizeOperationalState(s), cfg);
+          result = { operationalState: snap?.operationalState || summarizeOperationalState(s), teamStatusPath: path.join(dir, 'team-status.json') };
+        } else if (req.action === 'pause') {
+          s.manualPause = true;
+          s.stopRequested = false;
+          s.controlStatus = { requested: 'pause', requestedAt: Date.now(), completed: false, completedAt: null, stillExecuting: activeExecutingAgents(ls) };
+          save('lead-pause-requested', { reqId: req.id, reason: req.reason });
+          interrupts(ls, req.reason || 'pause requested via Tech Lead');
+          updateControlDrain(listAgents(), 'pause');
+          result = s.controlStatus;
+        } else if (req.action === 'stop') {
+          s.stopRequested = true;
+          s.manualPause = true;
+          s.controlStatus = { requested: 'stop', requestedAt: Date.now(), completed: false, completedAt: null, stillExecuting: activeExecutingAgents(ls) };
+          save('lead-stop-requested', { reqId: req.id, reason: req.reason });
+          interrupts(ls, req.reason || 'stop requested via Tech Lead');
+          updateControlDrain(listAgents(), 'stop');
+          result = s.controlStatus;
+        } else if (req.action === 'resume') {
+          s.manualPause = false;
+          s.stopRequested = false;
+          delete s.controlStatus;
+          if (s.quotaState?.recoveredReady) delete s.quotaState;
+          if (s.providerBackoff) delete s.providerBackoff;
+          s.paused = null;
+          resetReconcileBackoff(s);
+          save('lead-resume-requested', { reqId: req.id, reason: req.reason });
+          result = 'Resume requested; reconciliation queued';
+        } else if (req.action === 'recover-agents') {
+          resetReconcileBackoff(s);
+          s.reconciling = true;
+          save('reconcile-started', { trigger: 'lead-request', reqId: req.id });
+          try {
+            result = await reconcileTeam(s, cfg, save, {
+              allowRestart: true,
+              force: true,
+              pollAttempts: opts.reconcilePollAttempts ?? 15,
+              pollDelayMs: opts.reconcilePollDelayMs ?? 1000,
+            });
+          } finally {
+            delete s.reconciling;
+            save('reconcile-finished', { trigger: 'lead-request', reqId: req.id });
+          }
+        } else if (req.action === 'retry') {
+          retry(s.jobs[req.target], ls, req.reason || 'requested via Tech Lead');
+          result = `Retry queued for ${req.target}`;
+        } else if (req.action === 'replan-task') {
+          const queued = requestScopeReplan(s, cfg, req.target, 'lead');
+          if (queued) save('scope-replan-requested', { target: req.target, source: 'lead', reason: req.reason });
+          result = queued ? `Scope replan queued for ${req.target}` : `Scope replan already pending for ${req.target}`;
+        } else if (req.action === 'reopen-phase') {
+          must(!s.agents.some((a) => lookup(a, ls)?.agent_status === 'working'), 'Wait for active agents to stop before reopening a phase');
+          const res = reopenPhaseTransactional(store, s, cfg, req.target, { source: 'lead', verifyGit: true });
+          projection(s);
+          result = res;
+        } else if (req.action === 'escalate-task') {
+          store.enqueue('escalate-task', req.target);
+          result = `Escalation queued for ${req.target}`;
+        } else if (req.action === 'verify-retry') {
+          store.enqueue('verify-retry', req.target);
+          result = `Verification retry queued for ${req.target}`;
+        } else if (req.action === 'update-requirements') {
+          s.requirementUpdates ??= [];
+          const entry = {
+            id: req.id,
+            at: new Date().toISOString(),
+            note: req.note || req.reason,
+            source: 'tech-lead',
+          };
+          s.requirementUpdates.push(entry);
+          save('requirements-updated', { id: req.id });
+          result = entry;
+        } else if (req.action === 'update-priority') {
+          const newOrder = applyPriorityReorder(s, req.priorityOrder);
+          save('priority-updated', { id: req.id, order: newOrder });
+          result = { unstartedOrder: newOrder };
+        } else if (req.action === 'request-authorization') {
+          const authRes = recordAuthorizationRequest(s, req);
+          save('authorization-requested', { reqId: req.id, status: authRes.status, category: req.category });
+          result = authRes;
+        }
+        s.handledLeadRequests.push(req.id);
+        response = { id: req.id, ok: true, action: req.action, status: 'handled', result, at: new Date().toISOString() };
+        save('lead-request-handled', { id: req.id, action: req.action });
+      } catch (e) {
+        const reqId = item?.data?.id || item.name.replace(/\.json$/i, '');
+        response = { id: reqId, ok: false, action: item?.data?.action || null, status: 'rejected', error: e.message, at: new Date().toISOString() };
+        save('lead-request-rejected', { id: reqId, action: item?.data?.action || null, error: e.message });
+      }
+      archiveLeadRequest(dir, item, response);
+    }
+  }
+
   function guardLead(ls) {
     const a = role('lead');
     const l = lookup(a, ls);
@@ -802,6 +1177,17 @@ export async function engine(store, s, cfg, opts = {}) {
         delete s.leadDirectUntil;
         delete s.leadAttention;
         save('lead-idle-guard-cleared');
+      }
+      return;
+    }
+    // v1.1.0: Tech Lead is the primary conversational interface. Never interrupt legitimate
+    // conversations merely because no implementation job is assigned unless strict mode is opted in.
+    if (cfg.leadStrictIdleGuard !== true) {
+      if (s.leadUnexpectedSince || s.leadIdleStopRequested || s.leadAttention) {
+        delete s.leadUnexpectedSince;
+        delete s.leadIdleStopRequested;
+        delete s.leadAttention;
+        save('lead-consult-allowed');
       }
       return;
     }
@@ -1068,7 +1454,35 @@ export async function engine(store, s, cfg, opts = {}) {
   // Rehydrate read-only projection from authoritative SQLite before any dispatch.
   store.project(s);
   projection(s);
+  try { writeTeamStatusSnapshot(s, store, summarizeOperationalState(s), cfg); } catch {}
   console.log(`PhaseHerd Controller: ${s.runId} | ${dir}`);
+
+  // Automatic team reconciliation on startup/resume for existing runs (never breaks fresh PROVISION).
+  if (cfg.autoReconcile !== false && s.stage !== 'PROVISION' && s.stage !== 'COMPLETE' && !s.stopRequested) {
+    s.reconciling = true;
+    save('reconcile-started', { trigger: 'startup' });
+    try {
+      const rec = await reconcileTeam(s, cfg, save, {
+        allowRestart: !s.manualPause,
+        force: Boolean(opts.forceReconcile),
+        pollAttempts: opts.reconcilePollAttempts ?? 15,
+        pollDelayMs: opts.reconcilePollDelayMs ?? 1000,
+      });
+      if (rec.reconnected.length || rec.restarted.length || rec.failed.length) {
+        console.log(
+          `Team reconciled: healthy=${rec.healthy.length} reconnected=${rec.reconnected.length} restarted=${rec.restarted.length} deferred=${rec.deferred.length} failed=${rec.failed.length}`
+        );
+      }
+    } catch (e) {
+      note(`Startup session reconciliation warning: ${e.message}`);
+    } finally {
+      delete s.reconciling;
+      save('reconcile-finished', { trigger: 'startup' });
+    }
+  }
+
+  const drainTimeoutMs = opts.drainTimeoutMs ?? 15000;
+  let lastAutoReconcile = 0;
 
   while (!stop) {
     if (Date.now() - lastBeat > 5000) {
@@ -1076,10 +1490,12 @@ export async function engine(store, s, cfg, opts = {}) {
       lastBeat = Date.now();
     }
     try {
-      const ls = listAgents();
+      let ls = listAgents();
       let changedStatus = false;
       for (const a of s.agents) {
-        const status = lookup(a, ls)?.agent_status || 'unverified';
+        const live = lookup(a, ls);
+        const status = live?.agent_status || 'unverified';
+        if (live && captureSessionId(a, live)) changedStatus = true;
         if (a.liveStatus !== status) {
           a.liveStatus = status;
           a.liveStatusAt = Date.now();
@@ -1087,7 +1503,63 @@ export async function engine(store, s, cfg, opts = {}) {
         }
       }
       if (changedStatus) save('agent-status');
+      await processLeadRequests(ls);
       await commands(ls);
+
+      // Handle explicit STOP cleanly: drain executing agents, report honesty, exit loop.
+      if (s.stopRequested) {
+        interrupts(ls, 'user stop');
+        const drain = updateControlDrain(listAgents(), 'stop');
+        const waited = Date.now() - (s.stopRequestedAt || drain.requestedAt || Date.now());
+        if (drain.completed || waited >= drainTimeoutMs) {
+          s.paused = drain.completed
+            ? 'Stopped safely; recoverable state preserved.'
+            : `Stop requested; controller exiting while agents may still be executing: ${drain.stillExecuting.join(', ')}`;
+          save('controller-stopped', { completed: drain.completed, stillExecuting: drain.stillExecuting });
+          try { writeTeamStatusSnapshot(s, store, summarizeOperationalState(s), cfg); } catch {}
+          console.log(s.paused);
+          return;
+        }
+        await sleep(opts.pollMs || 1000);
+        continue;
+      }
+
+      // Automatic background reconciliation when required agents or active job owners are missing.
+      if (
+        cfg.autoReconcile !== false &&
+        s.stage !== 'PROVISION' &&
+        s.stage !== 'COMPLETE' &&
+        !s.manualPause &&
+        Date.now() - lastAutoReconcile > (opts.reconcileIntervalMs ?? 15000)
+      ) {
+        const missingNeeded = s.agents.some((a) => {
+          if (a.mode === 'headless' || a.provision === 'retired') return false;
+          const isPrimary = a.role !== 'worker';
+          const hasJob = Object.values(s.jobs || {}).some(
+            (j) => j.agent === a.name && ['pending', 'intent', 'sent'].includes(j.status)
+          );
+          if (!isPrimary && !hasJob) return false;
+          const eligible = !a.reconcileNextAt || Date.now() >= a.reconcileNextAt;
+          return eligible && !lookup(a, ls) && (a.reconcileAttempts || 0) < 3;
+        });
+        if (missingNeeded) {
+          lastAutoReconcile = Date.now();
+          s.reconciling = true;
+          save('reconcile-started', { trigger: 'missing-session' });
+          try {
+            await reconcileTeam(s, cfg, save, {
+              allowRestart: true,
+              pollAttempts: opts.reconcilePollAttempts ?? 12,
+              pollDelayMs: opts.reconcilePollDelayMs ?? 1000,
+            });
+          } finally {
+            delete s.reconciling;
+            save('reconcile-finished', { trigger: 'missing-session' });
+          }
+          ls = listAgents();
+        }
+      }
+
       guardLead(ls);
       inspectContext(ls);
       if (!(await gate(ls))) {
@@ -1614,6 +2086,8 @@ export async function engine(store, s, cfg, opts = {}) {
 
   try { interrupts(listAgents(), 'controller stopping'); } catch {}
   s.manualPause = true;
+  try { updateControlDrain(listAgents(), s.stopRequested ? 'stop' : 'pause'); } catch {}
   save('controller-stop');
+  try { writeTeamStatusSnapshot(s, store, summarizeOperationalState(s), cfg); } catch {}
   console.log('Stopped. Durable state retained. Resume via: phaseherd resume');
 }

@@ -1,33 +1,52 @@
 import http from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { classifyBlocker, summarizeRunStatus } from './recovery.mjs';
+import { classifyBlocker, summarizeOperationalState, summarizeRunStatus } from './recovery.mjs';
 
 // Expose only sanitized operational state: never raw prompts, credentials, or terminal logs.
 export function sanitizeDashboardState(s, db) {
+  const statusSummary = summarizeRunStatus(s);
+  const operationalState = statusSummary.operationalState || summarizeOperationalState(s);
+  const jobs = Object.values(s.jobs || {});
+  const activeTask = jobs.find((j) => j.kind === 'worker' && ['pending', 'intent', 'sent'].includes(j.status))
+    || jobs.find((j) => ['pending', 'intent', 'sent'].includes(j.status) && j.kind !== 'intro')
+    || null;
   return {
     runId: s.runId,
     stage: s.stage,
-    statusSummary: summarizeRunStatus(s),
+    operationalState,
+    statusSummary,
+    controlStatus: s.controlStatus || null,
     phase: s.roadmap?.[s.phaseIndex]?.title || null,
+    phaseId: s.roadmap?.[s.phaseIndex]?.id || null,
     phaseIndex: s.phaseIndex == null ? null : s.phaseIndex + 1,
     total: s.roadmap?.length || 0,
+    currentTask: activeTask ? { id: activeTask.id, kind: activeTask.kind, agent: activeTask.agent, status: activeTask.status, issue: activeTask.issue || null } : null,
     approved: (s.phases || []).map((p) => ({ id: p.id, title: p.title, sha: p.sha, tag: p.tag })),
     paused: s.paused || null,
     leadAttention: s.leadAttention || null,
     replan: s.replanRequest || s.replan || null,
+    lastReconcile: s.lastReconcile || null,
     scopeReplans: (s.replanHistory || []).map((h) => ({ phase: h.phase, number: h.number, target: h.target, source: h.source, planJob: h.planJob })),
     manualPause: Boolean(s.manualPause),
+    stopRequested: Boolean(s.stopRequested),
+    pendingAuthorizations: (s.pendingAuthorizations || []).filter((p) => p.status === 'pending'),
     candidate: s.candidate || null,
+    quotaState: s.quotaState || null,
     quota: s.quota
       ? {
           checkedAt: s.quota.checkedAt,
           policy: s.quota.policy,
           accounts: (s.quota.accounts || []).map((a) => ({
             name: a.name,
+            accountKey: a.accountKey,
             provider: a.provider,
+            roles: a.roles || [],
             telemetryType: a.telemetryType,
             supported: Boolean(a.supported),
+            unlimited: a.telemetryType === 'free_model' && a.provider === 'opencode',
             remaining: a.remaining,
+            resetAt: a.resetAt || null,
+            error: a.error || null,
           })),
         }
       : null,
@@ -38,17 +57,20 @@ export function sanitizeDashboardState(s, db) {
       label: a.label,
       role: a.role,
       provider: a.provider,
+      profileId: a.profileId || 'default',
       model: a.model,
       effort: a.effort,
       provision: a.provision,
       liveStatus: a.liveStatus,
+      sessionBound: Boolean(a.sessionId || (a.provision === 'started' && a.terminalId)),
       contextPercent: a.contextPercent ?? null,
+      lastReconcileError: a.lastReconcileError || null,
       job:
-        Object.values(s.jobs || {}).find(
+        jobs.find(
           (j) => j.agent === a.name && ['pending', 'intent', 'sent'].includes(j.status) && j.kind !== 'intro'
         )?.id || null,
     })),
-    jobs: Object.values(s.jobs || {}).map((j) => ({
+    jobs: jobs.map((j) => ({
       id: j.id,
       kind: j.kind,
       agent: j.agent,
@@ -65,7 +87,7 @@ export function sanitizeDashboardState(s, db) {
       at: e.at,
       event: e.event,
       seq: e.seq,
-      detail: e.detail?.id || e.detail?.agent || e.detail?.stage || e.detail?.phase || '',
+      detail: e.detail?.id || e.detail?.agent || e.detail?.stage || e.detail?.phase || e.detail?.action || '',
     })),
   };
 }
@@ -76,36 +98,54 @@ function renderHtml(token, nonce, lang = 'en') {
     ? {
         title: 'PhaseHerd — مرکز کنترل',
         connecting: 'در حال اتصال…',
-        pause: 'توقف نرم',
-        resume: 'ادامه',
+        pause: 'مکث کل پروژه',
+        stop: 'توقف ایمن پروژه',
+        resume: 'ادامه / بازیابی خودکار',
         consult: 'مشورت محدود با لیدر',
-        quotaSection: 'وضعیت و سهمیه',
-        agentsSection: 'ایجنت‌ها',
+        recoverAgents: 'همگام‌سازی ایجنت‌ها',
+        authSection: 'تصمیم‌های منتظر تأیید مالک',
+        approve: 'تأیید',
+        deny: 'رد',
+        recoverySection: 'فعالیت بازیابی و همگام‌سازی',
+        quotaSection: 'وضعیت، مانع فعلی و سهمیه',
+        agentsSection: 'تیم و وضعیت زنده ایجنت‌ها',
         jobsSection: 'وظایف و Checkpoint',
         phasesSection: 'فازهای تأییدشده',
-        eventsSection: 'رخدادها',
+        eventsSection: 'رخدادهای اخیر',
         commandsSection: 'دستورهای کنترلی',
         retry: 'تلاش مجدد',
         replan: 'بازبرنامه‌ریزی',
         leadNotice: 'اعلان لیدر',
-        noAlert: 'بدون هشدار ثبت‌شده',
+        noAlert: 'بدون مانع فعال',
+        unknownQuota: 'نامشخص (نامحدود نیست)',
+        freeModel: 'مدل رایگان',
+        resetPrefix: 'بازنشانی: ',
       }
     : {
         title: 'PhaseHerd Control Center',
         connecting: 'Connecting…',
-        pause: 'Soft Pause',
-        resume: 'Resume',
+        pause: 'Pause Project',
+        stop: 'Stop Project',
+        resume: 'Resume / Auto-Restore',
         consult: 'Lead Consult Window',
-        quotaSection: 'Status & Quota',
-        agentsSection: 'Agents',
+        recoverAgents: 'Reconcile Team',
+        authSection: 'Pending Owner Authorizations',
+        approve: 'Approve',
+        deny: 'Deny',
+        recoverySection: 'Recovery & Session Activity',
+        quotaSection: 'Status, Blocker & Quota',
+        agentsSection: 'Team & Live Agent Status',
         jobsSection: 'Jobs & Checkpoints',
         phasesSection: 'Approved Phases',
-        eventsSection: 'Events',
+        eventsSection: 'Recent Events',
         commandsSection: 'Control Commands',
         retry: 'Retry',
         replan: 'Replan',
         leadNotice: 'Lead Notice',
-        noAlert: 'No active warnings',
+        noAlert: 'No active blocker',
+        unknownQuota: 'UNKNOWN (not unlimited)',
+        freeModel: 'FREE MODEL',
+        resetPrefix: 'Reset: ',
       };
 
   return `<!doctype html>
@@ -143,14 +183,18 @@ small{color:#96a6bc}#attention{color:#ffc186;white-space:pre-wrap;margin-bottom:
 <header>
   <div><h1>${t.title}</h1><p id="connection">${t.connecting}</p></div>
   <div class="actions">
-    <button id="pause" class="warn">${t.pause}</button>
     <button id="resume">${t.resume}</button>
+    <button id="pause" class="warn">${t.pause}</button>
+    <button id="stop" class="warn">${t.stop}</button>
+    <button id="recover">${t.recoverAgents}</button>
     <button id="consult">${t.consult}</button>
     <span id="message"></span>
   </div>
 </header>
 <section class="grid" id="metrics"></section>
+<section id="auth-section" hidden><h2>${t.authSection}</h2><div id="auths"></div></section>
 <section><h2>${t.quotaSection}</h2><div id="attention"></div><div id="lead-attention"></div><div class="grid" id="quota"></div></section>
+<section><h2>${t.recoverySection}</h2><div id="recovery"></div></section>
 <section><h2>${t.agentsSection}</h2><table><thead><tr><th>Agent</th><th>Provider / Model / Effort</th><th>Session</th><th>Active Job</th></tr></thead><tbody id="agents"></tbody></table></section>
 <section><h2>${t.jobsSection}</h2><table><thead><tr><th>Job ID</th><th>Status</th><th>Attempt</th><th>Issue / Commit</th><th>Action</th></tr></thead><tbody id="jobs"></tbody></table></section>
 <section><h2>${t.phasesSection}</h2><div id="phases"></div></section>
@@ -175,34 +219,59 @@ async function command(action,target){
   }catch(e){tx(el('message'),'Error: '+e.message);}finally{busy=false;}
 }
 el('pause').onclick=()=>command('pause');
+el('stop').onclick=()=>command('stop');
 el('resume').onclick=()=>command('resume');
+el('recover').onclick=()=>command('recover-agents');
 el('consult').onclick=()=>command('lead-consult');
+const isRtl=${rtl};
 async function refresh(){
   try{
     const r=await fetch('/state',{cache:'no-store',headers:{'X-Local-Token':token}});
     const s=await r.json();
     if(!r.ok)throw Error(s.error||'HTTP '+r.status);
     const age=s.heartbeat?Math.round((Date.now()-s.heartbeat)/1000):null;
+    const op=s.operationalState||s.statusSummary;
+    const opLabel=(isRtl&&op?.labelFa)?op.labelFa:(op?.label||s.stage);
     tx(el('connection'),s.runId+' | '+(age===null?'No controller':age<20?'Controller active':'Stale heartbeat')+' | '+(age??'—')+'s');
     const metrics=[
-      ['Status',s.statusSummary?.label||s.stage],
-      ['Stage',s.stage],
-      ['Phase',s.phaseIndex!=null?s.phaseIndex+' / '+s.total:'—'],
-      ['Approved Phases',s.approved.length],
-      ['Accepted Jobs',s.jobs.filter(j=>j.status==='accepted').length+' / '+s.jobs.length],
-      ['Code Memory',s.memory?s.memory.symbols+' symbols ('+s.memory.mode+')':'—']
+      [isRtl?'وضعیت عملیاتی':'Operational State',opLabel],
+      [isRtl?'فاز':'Phase',s.phaseIndex!=null?s.phaseIndex+' / '+s.total+(s.phase?' ('+s.phase+')':''):'—'],
+      [isRtl?'وظیفه فعلی':'Current Task',s.currentTask?s.currentTask.id:'—'],
+      [isRtl?'فازهای تأییدشده':'Approved Phases',s.approved.length],
+      [isRtl?'کارهای پذیرفته‌شده':'Accepted Jobs',s.jobs.filter(j=>j.status==='accepted').length+' / '+s.jobs.length],
+      [isRtl?'مرحله داخلی':'Stage',s.stage]
     ];
     el('metrics').replaceChildren(...metrics.map(([k,v])=>{const x=node('div',null,'metric');x.append(node('small',k),node('b',v));return x;}));
-    tx(el('attention'),s.paused||s.statusSummary?.reason||${JSON.stringify(t.noAlert)});
+    const auths=s.pendingAuthorizations||[];
+    el('auth-section').hidden=auths.length===0;
+    el('auths').replaceChildren(...auths.map(a=>{
+      const box=node('div',null,'metric');
+      box.append(node('b',a.question),node('small',(a.category||'owner_decision')+' • '+(a.target||'project')));
+      const acts=node('div',null,'actions');
+      const okBtn=node('button',${JSON.stringify(t.approve)});
+      okBtn.onclick=()=>command('approve-auth',a.id);
+      const noBtn=node('button',${JSON.stringify(t.deny)},'warn');
+      noBtn.onclick=()=>command('deny-auth',a.id);
+      acts.append(okBtn,noBtn);
+      box.append(acts);
+      return box;
+    }));
+    const still=s.controlStatus?.stillExecuting||[];
+    const blockerText=(s.paused||op?.reason||${JSON.stringify(t.noAlert)})+(still.length?' | Executing: '+still.join(', '):'');
+    tx(el('attention'),blockerText);
     tx(el('lead-attention'),s.leadAttention?${JSON.stringify(t.leadNotice)}+': '+s.leadAttention:'');
+    const lr=s.lastReconcile;
+    const recText=lr?('Last reconcile: '+lr.at+' | healthy='+lr.healthy+' reconnected='+lr.reconnected+' restarted='+lr.restarted+' failed='+(lr.failed?.length||0)):'No reconciliation recorded yet';
+    tx(el('recovery'),recText+(s.scopeReplans?.length?' | Scope replans: '+s.scopeReplans.length:''));
     el('quota').replaceChildren(...(s.quota?.accounts||[]).map(a=>{
       const x=node('div',null,'metric'),b=node('div',null,'bar'),i=node('i');
       const pct=a.remaining;
       i.style.width=(pct??0)+'%';
       if(pct==null||pct<=8)i.style.background='#ed8e59';
       b.append(i);
-      const val=pct==null?(a.telemetryType==='free_model'?'FREE MODEL':a.telemetryType.toUpperCase()):pct.toFixed(1)+'%';
+      const val=pct==null?(a.unlimited?${JSON.stringify(t.freeModel)}:${JSON.stringify(t.unknownQuota)}):pct.toFixed(1)+'%';
       x.append(node('small',a.name),node('b',val),b);
+      if(a.resetAt)x.append(node('small',${JSON.stringify(t.resetPrefix)}+a.resetAt));
       return x;
     }));
     table('agents',s.agents.map(a=>row([
@@ -297,7 +366,7 @@ export async function dashboard(db, cfg, project) {
       req.on('end', () => {
         try {
           const body = JSON.parse(raw);
-          if (!['pause', 'resume', 'retry', 'lead-consult', 'replan-task'].includes(body.action)) {
+          if (!['pause', 'stop', 'resume', 'retry', 'recover-agents', 'lead-consult', 'replan-task', 'reopen-phase', 'approve-auth', 'deny-auth'].includes(body.action)) {
             throw Error('Invalid control action');
           }
           json(200, { id: db.enqueue(body.action, body.target || null) });

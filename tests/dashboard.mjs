@@ -78,6 +78,8 @@ async function runDashboardCase(reportLanguage, expectedDir) {
     const bodyText = await authState.text();
     const parsed = JSON.parse(bodyText);
     assert.equal(parsed.stage, 'WORK');
+    assert.ok(parsed.operationalState && typeof parsed.operationalState.code === 'string');
+    assert.ok(parsed.operationalState.labelFa && typeof parsed.operationalState.labelFa === 'string');
     assert.ok(parsed.statusSummary && typeof parsed.statusSummary.code === 'string');
     assert.ok(!bodyText.includes('SECRET_PROMPT_SHOULD_NOT_LEAK'));
 
@@ -105,6 +107,14 @@ async function runDashboardCase(reportLanguage, expectedDir) {
     });
     assert.equal(goodCtrl.status, 200);
     assert.equal(db.pending()[0].action, 'pause');
+
+    const stopCtrl = await fetch(`${base}/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: base, 'X-Local-Token': token },
+      body: JSON.stringify({ action: 'stop' }),
+    });
+    assert.equal(stopCtrl.status, 200);
+    assert.ok(db.pending().some((c) => c.action === 'stop'));
 
     const replanCtrl = await fetch(`${base}/control`, {
       method: 'POST',

@@ -14,6 +14,8 @@ const suites = [
   { file: 'recovery-engine.mjs', args: ['--experimental-test-module-mocks', '--test'], env: { PHASEHERD_TEST_AUTO: '1' } },
   { file: 'reopen.mjs', args: [], env: {} },
   { file: 'reopen-engine.mjs', args: ['--experimental-test-module-mocks', '--test'], env: {} },
+  { file: 'v110-lifecycle.mjs', args: [], env: {} },
+  { file: 'v110-engine.mjs', args: ['--experimental-test-module-mocks', '--test'], env: {} },
   { file: 'doctor.mjs', args: [], env: {} },
   { file: 'dashboard.mjs', args: [], env: {} },
   { file: 'guard.mjs', args: [], env: {} },

@@ -68,3 +68,16 @@ Existing v1.0.0 `.phaseherd/config.json` files continue to validate without chan
 - `maxScopeReplansPerPhase` (integer `1..5`, default `2`): Maximum recovery replans per phase, independent of review rounds.
 - `leadDirectConsult` (boolean, default `true`): Grant one bounded read-only consultation window when the user focuses Tech Lead. Set to `false` to require explicit `recover lead-consult` windows only.
 - `leadDirectConsultMinutes` (integer `1..60`, default `20`): Duration of each focus-based direct consultation turn. Quota and manual-pause gates always take precedence.
+
+## Autonomous Lifecycle Options (v1.1.0, optional & backward-compatible)
+
+Existing v1.0.x `.phaseherd/config.json` files continue to validate unchanged:
+
+- `autoReconcile` (boolean, default `true`): Automatically discover, reconnect, capture session IDs, reuse bare shell panes, and restore missing Herdr agents on startup, resume, and session loss.
+- `leadStrictIdleGuard` (boolean, default `false`): When `false` (default), legitimate conversations with the Tech Lead are never interrupted merely because no implementation job is assigned. Set `true` to restore the legacy aggressive Lead Idle Guard.
+- `quota.onExhausted` (`"pause_all"` default | `"wait_provider"` | `"continue_independent"`):
+  - `pause_all`: Pause the entire project safely when any required account reaches `stopRemainingPercent` (conservative default).
+  - `wait_provider`: Interrupt and hold only agents on the exhausted provider/account while waiting for recovery.
+  - `continue_independent`: Only when explicitly enabled, allow healthy authorized accounts to continue independent work while holding exhausted accounts.
+- `quota.autoResume` (boolean, default `false`): When `true`, automatically resume from a quota-only pause (never from manual pause/stop) once all blocked accounts recover above `dispatchRemainingPercent`.
+- `quota.providerBackoffSeconds` (integer `5..600`, default `30`): Base backoff for transient provider failures.

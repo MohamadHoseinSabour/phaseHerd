@@ -397,7 +397,7 @@ export function classifyBlocker(j, report = null, protectedPaths = []) {
     return { kind: 'protected_path', label: 'Protected path violation', autoRecoverable: false, suggestedAction: 'manual' };
   }
   if (j.issueKind === 'session' || /session missing|terminal identity/i.test(issue)) {
-    return { kind: 'session', label: 'Agent session missing or changed', autoRecoverable: false, suggestedAction: 'rebind' };
+    return { kind: 'session', label: 'Agent session missing or changed', autoRecoverable: true, suggestedAction: 'recover-agents' };
   }
   if (j.issueKind === 'uncertain' || /delivery uncertain/i.test(issue)) {
     return { kind: 'uncertain_side_effect', label: 'Uncertain dispatch delivery', autoRecoverable: false, suggestedAction: 'manual' };
@@ -444,6 +444,128 @@ export function detectScopeConflict(j, report = null, protectedPaths = []) {
   return info.kind === 'scope' || info.kind === 'dependency';
 }
 
+const OP_LABELS = {
+  running: { en: 'Running', fa: 'در حال اجرا' },
+  pausing: { en: 'Pausing', fa: 'در حال مکث' },
+  paused: { en: 'Paused', fa: 'متوقف موقت' },
+  stopping: { en: 'Stopping', fa: 'در حال توقف کامل' },
+  stopped: { en: 'Stopped', fa: 'متوقف شده' },
+  restoring_agents: { en: 'Restoring agents', fa: 'در حال بازیابی ایجنت‌ها' },
+  waiting_quota: { en: 'Waiting for quota', fa: 'در انتظار سهمیه' },
+  waiting_provider: { en: 'Waiting for provider', fa: 'در انتظار سرویس‌دهنده' },
+  recovering_failure: { en: 'Recovering from failure', fa: 'در حال بازیابی خطا' },
+  waiting_authorization: { en: 'Waiting for user authorization', fa: 'در انتظار تأیید کاربر' },
+  reviewing: { en: 'Reviewing', fa: 'در حال بازبینی مستقل' },
+  completed: { en: 'Completed successfully', fa: 'با موفقیت تکمیل شده' },
+};
+
+function makeOpState(code, reason, { recoverable = true, stillExecuting = [], extra = null } = {}) {
+  const lbl = OP_LABELS[code] || OP_LABELS.running;
+  return {
+    code,
+    label: lbl.en,
+    labelFa: lbl.fa,
+    reason: reason || lbl.en,
+    recoverable,
+    ...(stillExecuting.length ? { stillExecuting } : {}),
+    ...(extra ? { detail: extra } : {}),
+  };
+}
+
+// Unified 12-state operational lifecycle model for dashboard, CLI, and Tech Lead reporting.
+// Never reports 'completed' when a run is unfinished or NOT APPROVED.
+export function summarizeOperationalState(s) {
+  const paused = s.paused || null;
+  const cs = s.controlStatus || null;
+  const stillExecuting = Array.isArray(cs?.stillExecuting) ? cs.stillExecuting : [];
+  const pendingAuths = (s.pendingAuthorizations || []).filter((p) => p.status === 'pending');
+
+  if (s.stage === 'COMPLETE') {
+    if (s.final?.verdict === 'APPROVED') {
+      return makeOpState('completed', 'APPROVED', { recoverable: false });
+    }
+    return makeOpState(
+      'waiting_authorization',
+      `NOT APPROVED at ${phaseId(s) || 'current phase'} r${s.revision ?? '?'} (recoverable; reopen phase to continue)`,
+      { recoverable: true, extra: { verdict: s.final?.verdict || 'NOT APPROVED' } }
+    );
+  }
+  if (s.stopRequested) {
+    if (cs?.requested === 'stop' && !cs.completed) {
+      return makeOpState('stopping', `Waiting for agents to stop: ${stillExecuting.join(', ') || 'draining'}`, { recoverable: true, stillExecuting });
+    }
+    return makeOpState('stopped', paused || 'Stopped safely; recoverable state preserved', { recoverable: true, stillExecuting });
+  }
+  if (s.manualPause) {
+    if (cs?.requested === 'pause' && !cs.completed) {
+      return makeOpState('pausing', `Waiting for agents to drain: ${stillExecuting.join(', ') || 'draining'}`, { recoverable: true, stillExecuting });
+    }
+    return makeOpState('paused', paused || 'Paused by user; resume whenever ready', { recoverable: true, stillExecuting });
+  }
+  if (s.reconciling) {
+    return makeOpState('restoring_agents', 'Reconciling Herdr workspaces, panes, sessions, and worktrees', { recoverable: true });
+  }
+  if (s.quotaState?.status === 'exhausted' || (paused && /quota|reserve buffer/i.test(paused))) {
+    const blocked = s.quotaState?.blockedAccounts || [];
+    const reason = blocked.length
+      ? blocked.map((b) => `${b.name}${b.resetAt ? ` (reset ${b.resetAt})` : ''}`).join('; ')
+      : (paused || 'Required account quota exhausted or below threshold');
+    return makeOpState('waiting_quota', reason, { recoverable: true, extra: s.quotaState || null });
+  }
+  if (s.providerBackoff?.until && Date.now() < s.providerBackoff.until) {
+    return makeOpState(
+      'waiting_provider',
+      s.providerBackoff.reason || `Provider backoff until ${new Date(s.providerBackoff.until).toISOString()}`,
+      { recoverable: true, extra: s.providerBackoff }
+    );
+  }
+  if (s.stage === 'REVIEW_LIMIT' || s.stage === 'BLOCKED' || s.stage === 'INTRO' || pendingAuths.length > 0) {
+    const reason = pendingAuths.length
+      ? pendingAuths[0].question
+      : (paused || (s.stage === 'REVIEW_LIMIT'
+          ? `Review round limit reached for ${phaseId(s) || 'current phase'}`
+          : s.stage === 'INTRO'
+            ? 'Waiting for requirements and project approval via Tech Lead'
+            : 'Waiting for owner authorization to continue'));
+    return makeOpState('waiting_authorization', reason, { recoverable: true });
+  }
+  if (s.stage === 'RECOVERY_PLAN' || s.replanRequest || s.mergeIntent) {
+    return makeOpState('recovering_failure', paused || (s.mergeIntent ? `Recovering merge for ${s.mergeIntent.job}` : 'Strategist replanning unfinished tasks'), { recoverable: true });
+  }
+  const jobs = Object.values(s.jobs || {});
+  const activeJobs = jobs.filter((j) => ['intent', 'sent'].includes(j.status));
+  const auxBusy = activeJobs.filter((j) => ['supervise', 'advice'].includes(j.kind));
+  const troubled = activeJobs.filter((j) => j.issue && !['supervise', 'advice'].includes(j.kind));
+  if (troubled.some((j) => j.issueKind === 'session')) {
+    return makeOpState('restoring_agents', troubled.find((j) => j.issueKind === 'session').issue, { recoverable: true });
+  }
+  if (troubled.some((j) => classifyBlocker(j, null, s.protectedPaths || []).kind === 'human_approval' || classifyBlocker(j, null, s.protectedPaths || []).kind === 'protected_path')) {
+    const t = troubled.find((j) => ['human_approval', 'protected_path'].includes(classifyBlocker(j, null, s.protectedPaths || []).kind));
+    return makeOpState('waiting_authorization', t.issue, { recoverable: true });
+  }
+  if (troubled.some((j) => classifyBlocker(j, null, s.protectedPaths || []).kind === 'provider_failure')) {
+    const t = troubled.find((j) => classifyBlocker(j, null, s.protectedPaths || []).kind === 'provider_failure');
+    return makeOpState('waiting_provider', t.issue, { recoverable: true });
+  }
+  if (auxBusy.length > 0 || troubled.length > 0) {
+    const reason = auxBusy.length ? `Autonomous escalation active (${auxBusy[0].id})` : `${troubled[0].id}: ${troubled[0].issue}`;
+    return makeOpState('recovering_failure', reason, { recoverable: true });
+  }
+  if (paused && PERM_RE.test(paused)) {
+    return makeOpState('waiting_authorization', paused, { recoverable: true });
+  }
+  if (paused && PROVIDER_RE.test(paused)) {
+    return makeOpState('waiting_provider', paused, { recoverable: true });
+  }
+  if (s.stage === 'REVIEW_PREP' || s.stage === 'REVIEW_SLICES' || s.stage === 'REVIEW') {
+    return makeOpState('reviewing', paused || `Independent review (${s.stage})`, { recoverable: true });
+  }
+  if (s.stage === 'PROVISION') {
+    return makeOpState('restoring_agents', 'Provisioning and verifying development team', { recoverable: true });
+  }
+  return makeOpState('running', paused || `Stage ${s.stage}`, { recoverable: true });
+}
+
 // Produce an accurate high-level status classification that separates the true
 // project state/blocker from transient Lead consultation notices.
 export function summarizeRunStatus(s) {
@@ -454,11 +576,13 @@ export function summarizeRunStatus(s) {
   const troubled = activeJobs.filter((j) => j.issue && !['supervise', 'advice'].includes(j.kind));
   const auxBusy = activeJobs.filter((j) => ['supervise', 'advice'].includes(j.kind));
   const replansUsed = countReplansUsed(s);
+  const operationalState = summarizeOperationalState(s);
   const common = {
     projectBlocker: paused,
     leadAttention,
     activeReplan: s.replanRequest || s.replan || null,
     replansUsed,
+    operationalState,
   };
 
   if (s.stage === 'COMPLETE') {
