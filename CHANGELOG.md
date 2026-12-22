@@ -2,6 +2,14 @@
 
 All notable changes to PhaseHerd are documented in this file.
 
+## [1.2.3] — 2026-12-22
+
+Fixes rejection of valid agent reports serialized by Windows PowerShell 5.1 `ConvertTo-Json` (which wraps arrays in `{ "value": [...], "Count": N }`) and improves review validation diagnostics.
+
+### Fixed
+- **PowerShell 5.1 array-wrapper normalization (`src/engine.mjs`)**: `normalizeReportArrays` strictly unwraps `{ value: [...], Count: N }` objects on known report array fields (`tests`, `findings`, `duplicateDispositions`, `unrunChecks`, `phases`, `tasks`, `coverage`) inside `readReport()` without relaxing any item, SHA, or provenance validation.
+- **Explicit review validation error details (`src/engine.mjs`)**: Lists which check failed (`status`, `summary`, `tests`, `findings`, `sha`) instead of a generic `Invalid review evidence or SHA`.
+
 ## [1.2.2] — 2026-12-22
 
 Fixes silent stalls when an auxiliary `supervise` / `advice` job stops idle without a report (e.g., prompt swallowed right after account-pool restart).

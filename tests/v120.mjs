@@ -12,6 +12,7 @@ import { switchAgentAccount } from '../src/reconcile.mjs';
 import { getProvider } from '../src/providers/index.mjs';
 import { getPreviewBranchInfo, promotePreviewToMain, syncPreviewBranch } from '../src/preview.mjs';
 import { buildAgentDetail, redactSecrets, sanitizeDashboardState } from '../src/dashboard.mjs';
+import { normalizePsArray, normalizeReportArrays } from '../src/engine.mjs';
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'phaseherd-v120-'));
 try {
@@ -264,7 +265,23 @@ try {
     db.close();
   }
 
-  console.log('PASS v120: accountPools validation & balancing, switchAgentAccount, pre-main sync & promote-main, non-FF protection, dashboard SVG/inspector/chat auth & secret redaction');
+  // ── 6. PowerShell 5.1 ConvertTo-Json array-wrapper normalization ──
+  const wrapped = normalizeReportArrays({
+    status: 'APPROVED',
+    tests: { value: [{ command: 'py manage.py test', exitCode: 0 }], Count: 1 },
+    findings: { value: [], Count: 0 },
+    duplicateDispositions: { value: [{ key: 'k', reason: 'ok' }], Count: 1 },
+  });
+  assert.ok(Array.isArray(wrapped.tests) && wrapped.tests.length === 1);
+  assert.ok(Array.isArray(wrapped.findings) && wrapped.findings.length === 0);
+  assert.ok(Array.isArray(wrapped.duplicateDispositions) && wrapped.duplicateDispositions.length === 1);
+  // Reject malformed wrappers with mismatched Count or extra keys
+  const badWrap = { value: [1], Count: 9 };
+  assert.equal(normalizePsArray(badWrap), badWrap);
+  const extraKey = { value: [1], Count: 1, extra: true };
+  assert.equal(normalizePsArray(extraKey), extraKey);
+
+  console.log('PASS v120: accountPools validation & balancing, switchAgentAccount, pre-main sync & promote-main, non-FF protection, dashboard SVG/inspector/chat auth & secret redaction, PS5.1 array unwrap');
 } finally {
   try { fs.rmSync(temp, { recursive: true, force: true }); } catch {}
 }

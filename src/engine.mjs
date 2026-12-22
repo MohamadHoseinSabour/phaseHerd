@@ -49,6 +49,27 @@ const ancestry = (cwd, a, b) => {
 const changed = (cwd, a, b) =>
   git(cwd, 'diff', '--no-renames', '--name-only', '-z', a, b).split('\0').filter(Boolean);
 
+// Unwrap Windows PowerShell 5.1 ConvertTo-Json array wrappers ({ value: [...], Count: N })
+// strictly without relaxing any validation of the contained items or SHA/provenance evidence.
+export function normalizePsArray(v) {
+  if (Array.isArray(v)) return v;
+  if (v && typeof v === 'object' && Array.isArray(v.value)) {
+    const keys = Object.keys(v);
+    const validKeys = keys.every((k) => k === 'value' || k === 'Count');
+    const validCount = v.Count == null || v.Count === v.value.length;
+    if (validKeys && validCount) return v.value;
+  }
+  return v;
+}
+
+export function normalizeReportArrays(r) {
+  if (!r || typeof r !== 'object') return r;
+  for (const field of ['tests', 'findings', 'duplicateDispositions', 'unrunChecks', 'phases', 'tasks', 'coverage']) {
+    if (field in r) r[field] = normalizePsArray(r[field]);
+  }
+  return r;
+}
+
 const validTests = (r) =>
   Array.isArray(r.tests) && r.tests.every((t) => str(t.command) && Number.isInteger(t.exitCode));
 
@@ -433,7 +454,7 @@ export async function engine(store, s, cfg, opts = {}) {
   function readReport(j) {
     if (!j.attempt) return null;
     try {
-      const r = readJson(reportFile(j));
+      const r = normalizeReportArrays(readJson(reportFile(j)));
       return r.jobId === j.id &&
         r.attempt === j.attempt &&
         r.inputSha === j.inputSha &&
@@ -1987,7 +2008,15 @@ export async function engine(store, s, cfg, opts = {}) {
           `Independently review phase ${phase().id} diff ${s.phaseBase}..${s.candidate}. Use accepted slice reviews in controller state when present; verify acceptance criteria, scope, quality, security, tests, and architecture. Inspect ${s.duplicateReport} and disposition every duplicate candidate. Do not edit code. Run feasible checks with exact exit codes.`
         );
         const r = await progress(j, ls, (rep) => {
-          must(['APPROVED', 'CHANGES_REQUIRED'].includes(rep.status) && str(rep.summary) && validTests(rep) && Array.isArray(rep.findings) && candidate() === j.inputSha, 'Invalid review evidence or SHA');
+          const okStatus = ['APPROVED', 'CHANGES_REQUIRED'].includes(rep.status);
+          const okSummary = str(rep.summary);
+          const okTests = validTests(rep);
+          const okFindings = Array.isArray(rep.findings);
+          const okSha = candidate() === j.inputSha;
+          must(
+            okStatus && okSummary && okTests && okFindings && okSha,
+            `Invalid review evidence or SHA (status=${okStatus}, summary=${okSummary}, tests=${okTests}, findings=${okFindings}, sha=${okSha})`
+          );
           if (rep.status === 'APPROVED') {
             must(rep.findings.length === 0 && allSuccess(rep), 'Approval requires passing executed checks and zero findings');
             must(
