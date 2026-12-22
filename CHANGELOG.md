@@ -2,6 +2,10 @@
 
 All notable changes to PhaseHerd are documented in this file.
 
+## [1.2.4] — 2026-12-22
+
+Extends PowerShell 5.1 array-wrapper normalization to also unwrap single-element `[{ "value": [...], "Count": N }]` produced by `@($obj.tests)`.
+
 ## [1.2.3] — 2026-12-22
 
 Fixes rejection of valid agent reports serialized by Windows PowerShell 5.1 `ConvertTo-Json` (which wraps arrays in `{ "value": [...], "Count": N }`) and improves review validation diagnostics.

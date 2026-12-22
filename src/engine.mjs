@@ -49,16 +49,17 @@ const ancestry = (cwd, a, b) => {
 const changed = (cwd, a, b) =>
   git(cwd, 'diff', '--no-renames', '--name-only', '-z', a, b).split('\0').filter(Boolean);
 
-// Unwrap Windows PowerShell 5.1 ConvertTo-Json array wrappers ({ value: [...], Count: N })
-// strictly without relaxing any validation of the contained items or SHA/provenance evidence.
+function isPsWrapper(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v) || !Array.isArray(v.value)) return false;
+  const keys = Object.keys(v);
+  return keys.every((k) => k === 'value' || k === 'Count') && (v.Count == null || v.Count === v.value.length);
+}
+
+// Unwrap Windows PowerShell 5.1 ConvertTo-Json array wrappers ({ value: [...], Count: N }
+// or single-element [{ value: [...], Count: N }]) strictly without relaxing validation.
 export function normalizePsArray(v) {
-  if (Array.isArray(v)) return v;
-  if (v && typeof v === 'object' && Array.isArray(v.value)) {
-    const keys = Object.keys(v);
-    const validKeys = keys.every((k) => k === 'value' || k === 'Count');
-    const validCount = v.Count == null || v.Count === v.value.length;
-    if (validKeys && validCount) return v.value;
-  }
+  if (isPsWrapper(v)) return v.value;
+  if (Array.isArray(v) && v.length === 1 && isPsWrapper(v[0])) return v[0].value;
   return v;
 }
 

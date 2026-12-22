@@ -268,7 +268,7 @@ try {
   // ── 6. PowerShell 5.1 ConvertTo-Json array-wrapper normalization ──
   const wrapped = normalizeReportArrays({
     status: 'APPROVED',
-    tests: { value: [{ command: 'py manage.py test', exitCode: 0 }], Count: 1 },
+    tests: [{ value: [{ command: 'py manage.py test', exitCode: 0 }], Count: 1 }],
     findings: { value: [], Count: 0 },
     duplicateDispositions: { value: [{ key: 'k', reason: 'ok' }], Count: 1 },
   });
