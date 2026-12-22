@@ -542,3 +542,72 @@ export function resetReconcileBackoff(s) {
     }
   }
 }
+
+/**
+ * Safely switch an idle agent to another authorized account profile inside the same provider pool.
+ * Clears sessionId (sessions are per-account) and updates profileEnv + manifest + pane cleanly.
+ */
+export async function switchAgentAccount(s, a, choice, adapter, save, {
+  pollAttempts = 15,
+  pollDelayMs = 1000,
+  restartInPane = true,
+} = {}) {
+  const prev = {
+    profileId: a.profileId,
+    accountKey: a.accountKey,
+    sessionId: a.sessionId || null,
+  };
+  a.profileId = choice.profileId;
+  a.accountKey = choice.accountKey;
+  a.profileEnv = adapter.buildProfileEnv(choice.profile);
+  const baseLabel = String(a.label || a.role).replace(/\s*\([^)]*\)\s*$/, '');
+  a.label = `${baseLabel} (${adapter.displayName}${choice.profileId && choice.profileId !== 'default' ? `:${choice.profileId}` : ''})`;
+  // Provider session IDs belong to their original account; never resume cross-account.
+  delete a.sessionId;
+
+  s.accountSwitchHistory ??= [];
+  s.accountSwitchHistory.push({
+    at: new Date().toISOString(),
+    agent: a.name,
+    role: a.role,
+    provider: a.provider,
+    from: prev.profileId,
+    to: choice.profileId,
+    fromRemaining: choice.fromRemaining ?? null,
+    toRemaining: choice.remaining ?? null,
+    reason: choice.reason,
+  });
+  save('agent-account-rebalanced', {
+    agent: a.name,
+    role: a.role,
+    from: prev.profileId,
+    to: choice.profileId,
+    reason: choice.reason,
+  });
+  projection(s);
+
+  if (!restartInPane || !a.paneId) return { switched: true, restarted: false };
+
+  // Gracefully exit previous idle CLI (best-effort ctrl+c/exit) and launch under new profile env.
+  try {
+    herdrExec('agent', 'send-keys', a.name, 'ctrl+c');
+    await sleep(300);
+  } catch {}
+  try {
+    const cmd = `${buildProfilePrefix(s, a)}${resumeCommandOrDefault(a)}`;
+    herdrExec('pane', 'run', a.paneId, cmd);
+    const recognized = await waitForRecognition(a, a.paneId, pollAttempts, pollDelayMs);
+    if (recognized) {
+      save('agent-account-restarted', { agent: a.name, profileId: a.profileId, paneId: a.paneId, sessionId: a.sessionId || null });
+      projection(s);
+      return { switched: true, restarted: true };
+    }
+  } catch (e) {
+    a.lastReconcileError = e.message;
+    save('agent-account-restart-pending', { agent: a.name, error: e.message });
+  }
+  a.provision = 'pane-created';
+  a.terminalId = null;
+  save('agent-account-rebind-pending', { agent: a.name, profileId: a.profileId });
+  return { switched: true, restarted: false };
+}

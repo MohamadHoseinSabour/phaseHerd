@@ -81,3 +81,16 @@ Existing v1.0.x `.phaseherd/config.json` files continue to validate unchanged:
   - `continue_independent`: Only when explicitly enabled, allow healthy authorized accounts to continue independent work while holding exhausted accounts.
 - `quota.autoResume` (boolean, default `false`): When `true`, automatically resume from a quota-only pause (never from manual pause/stop) once all blocked accounts recover above `dispatchRemainingPercent`.
 - `quota.providerBackoffSeconds` (integer `5..600`, default `30`): Base backoff for transient provider failures.
+
+## Multi-Account Pool & Preview Branch Options (v1.2.0, optional & backward-compatible)
+
+- `quota.accountPools` (object, default `{}`): Explicitly opt in to load balancing across authorized profiles of the same provider, e.g.:
+  ```json
+  "quota": {
+    "accountPools": { "codex": ["gpt-01", "gpt-02"] },
+    "loadBalanceStrategy": "highest_remaining",
+    "rebalanceThresholdPercent": 15
+  }
+  ```
+  PhaseHerd never chooses profiles outside your configured pool, never switches providers, and never interrupts active jobs or a focused Tech Lead conversation.
+- `previewBranch` (string, default `"pre-main"`): Single branch where every approved phase is automatically fast-forwarded for convenient inspection and manual GitHub preview pushes. Cannot be `"main"` or `"master"`. After `COMPLETE / APPROVED`, run `phaseherd promote-main` to merge into `main`.

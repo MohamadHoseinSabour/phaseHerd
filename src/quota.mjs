@@ -3,28 +3,107 @@ import { loadProfiles, resolveRoleProfile } from './config.mjs';
 
 export function collectQuotaTargets(cfg, profilesObj = loadProfiles()) {
   const byAccount = new Map();
-  for (const [roleId, roleCfg] of Object.entries(cfg.roles || {})) {
-    if (!roleCfg?.provider) continue;
-    const adapter = getProvider(roleCfg.provider);
-    if (!adapter) continue;
-    const profile = resolveRoleProfile(roleCfg, profilesObj);
+  const addTarget = (providerId, profileId, roleTag) => {
+    const adapter = getProvider(providerId);
+    if (!adapter) return;
+    const profile = resolveRoleProfile({ provider: providerId, profile: profileId || 'default' }, profilesObj);
     const key = adapter.accountKey(profile);
     if (!byAccount.has(key)) {
       byAccount.set(key, {
         accountKey: key,
         provider: adapter.id,
+        profileId: profile.id || profileId || 'default',
         displayName: adapter.displayName,
         profile,
-        roles: [roleId],
+        roles: roleTag ? [roleTag] : [],
+        inPool: false,
         quotaTelemetry: Boolean(adapter.capabilities.quotaTelemetry),
         quotaType: adapter.capabilities.quotaType || 'unknown',
       });
     } else {
       const existing = byAccount.get(key);
-      if (!existing.roles.includes(roleId)) existing.roles.push(roleId);
+      if (roleTag && !existing.roles.includes(roleTag)) existing.roles.push(roleTag);
+    }
+    return byAccount.get(key);
+  };
+
+  for (const [roleId, roleCfg] of Object.entries(cfg.roles || {})) {
+    if (!roleCfg?.provider) continue;
+    addTarget(roleCfg.provider, roleCfg.profile, roleId);
+  }
+  for (const [providerId, pool] of Object.entries(cfg.quota?.accountPools || {})) {
+    if (!Array.isArray(pool)) continue;
+    for (const profileId of pool) {
+      const entry = addTarget(providerId, profileId, null);
+      if (entry) entry.inPool = true;
     }
   }
   return [...byAccount.values()];
+}
+
+export function selectPoolAccount(agentState, cfg, quotaRows = [], profilesObj = loadProfiles(), rrState = {}) {
+  if (!agentState || !cfg?.quota?.accountPools) return null;
+  const pool = cfg.quota.accountPools[agentState.provider];
+  if (!Array.isArray(pool) || pool.length < 2) return null;
+  const adapter = getProvider(agentState.provider);
+  if (!adapter || !adapter.isPrimary) return null;
+
+  const uniquePool = [...new Set(pool)];
+  const dispatchPct = cfg.quota.dispatchRemainingPercent ?? 8;
+  const thresholdDiff = cfg.quota.rebalanceThresholdPercent ?? 15;
+  const strategy = cfg.quota.loadBalanceStrategy || 'highest_remaining';
+
+  const candidates = uniquePool.map((profileId) => {
+    const profile = resolveRoleProfile({ provider: agentState.provider, profile: profileId }, profilesObj);
+    const accountKey = adapter.accountKey(profile);
+    const row = (quotaRows || []).find((r) => r.accountKey === accountKey);
+    const remaining = typeof row?.remaining === 'number' && Number.isFinite(row.remaining) ? row.remaining : null;
+    const healthy = remaining !== null ? remaining > dispatchPct : (cfg.quota.policy === 'conservative' && row && !row.supported);
+    return { profileId, profile, accountKey, remaining, healthy, resetAt: row?.resetAt || null };
+  });
+
+  const current = candidates.find((c) => c.accountKey === agentState.accountKey || c.profileId === agentState.profileId);
+  const healthyOthers = candidates.filter((c) => c.healthy && (!current || c.accountKey !== current.accountKey));
+  if (!healthyOthers.length) return null;
+
+  if (strategy === 'round_robin') {
+    const allHealthy = candidates.filter((c) => c.healthy);
+    if (allHealthy.length < 2) return null;
+    const cursor = Number(rrState[agentState.provider] || 0) % allHealthy.length;
+    const chosen = allHealthy[cursor];
+    if (current && chosen.accountKey === current.accountKey) return null;
+    return {
+      profileId: chosen.profileId,
+      profile: chosen.profile,
+      accountKey: chosen.accountKey,
+      remaining: chosen.remaining,
+      fromProfileId: agentState.profileId,
+      fromRemaining: current?.remaining ?? null,
+      reason: `round_robin rotation (${agentState.profileId} -> ${chosen.profileId})`,
+      nextCursor: cursor + 1,
+    };
+  }
+
+  // Default: highest_remaining
+  const measurable = healthyOthers.filter((c) => c.remaining !== null).sort((a, b) => b.remaining - a.remaining);
+  if (!measurable.length) return null;
+  const best = measurable[0];
+  const curRem = current?.remaining ?? null;
+  const currentLow = curRem !== null && curRem <= dispatchPct;
+  const gapEnough = curRem === null || (best.remaining - curRem) >= thresholdDiff;
+  if (!currentLow && !gapEnough) return null;
+
+  return {
+    profileId: best.profileId,
+    profile: best.profile,
+    accountKey: best.accountKey,
+    remaining: best.remaining,
+    fromProfileId: agentState.profileId,
+    fromRemaining: curRem,
+    reason: currentLow
+      ? `current account ${agentState.profileId} low (${curRem.toFixed(1)}% <= ${dispatchPct}%) -> ${best.profileId} (${best.remaining.toFixed(1)}%)`
+      : `balance quota (${agentState.profileId} ${curRem === null ? 'unknown' : `${curRem.toFixed(1)}%`} -> ${best.profileId} ${best.remaining.toFixed(1)}%)`,
+  };
 }
 
 function normalizeResetIso(raw) {
@@ -71,13 +150,16 @@ export async function probeQuotas(cfg, profilesObj = loadProfiles(), env = proce
       const telemetryType = reading.telemetryType || target.quotaType;
       const isFreeModel = telemetryType === 'free_model' && target.provider === 'opencode';
       const remaining = typeof reading.remaining === 'number' && Number.isFinite(reading.remaining) ? reading.remaining : null;
+      const roleLabel = target.roles.length > 1
+        ? `shared: ${target.roles.join(', ')}`
+        : (target.roles[0] || 'pool standby');
       return {
-        name: target.roles.length > 1
-          ? `${target.displayName} (${target.profile.id}; shared: ${target.roles.join(', ')})`
-          : `${target.displayName} (${target.profile.id}; ${target.roles[0]})`,
+        name: `${target.displayName} (${target.profile.id}; ${roleLabel})`,
         accountKey: target.accountKey,
+        profileId: target.profileId || target.profile.id || 'default',
         provider: target.provider,
         roles: target.roles,
+        inPool: Boolean(target.inPool),
         telemetryType,
         supported: Boolean(reading.supported),
         unlimited: isFreeModel,

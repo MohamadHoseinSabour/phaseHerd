@@ -86,6 +86,9 @@ export function createDefaultConfig({
       onExhausted: 'pause_all', // 'pause_all' | 'wait_provider' | 'continue_independent'
       autoResume: false,
       providerBackoffSeconds: 30,
+      accountPools: {}, // e.g. { codex: ['gpt-01', 'gpt-02'] } — explicit opt-in only
+      loadBalanceStrategy: 'highest_remaining', // 'highest_remaining' | 'round_robin'
+      rebalanceThresholdPercent: 15,
       stopRemainingPercent: 5,
       dispatchRemainingPercent: 8,
       pollSeconds: 30,
@@ -96,6 +99,7 @@ export function createDefaultConfig({
     verificationCommands: [],
     phaseChecks: {},
     dashboardPort,
+    previewBranch: 'pre-main',
     reportLanguage, // 'en' | 'fa'
     codeMemory: {
       ctags: null,
@@ -211,6 +215,20 @@ export function validateConfig(cfg, { profiles = null, requireAgyConfirm = false
   must(cfg.quota.onExhausted == null || ['pause_all', 'wait_provider', 'continue_independent'].includes(cfg.quota.onExhausted), "quota.onExhausted must be 'pause_all', 'wait_provider', or 'continue_independent'");
   must(cfg.quota.autoResume == null || typeof cfg.quota.autoResume === 'boolean', 'quota.autoResume must be boolean');
   must(cfg.quota.providerBackoffSeconds == null || (Number.isInteger(cfg.quota.providerBackoffSeconds) && cfg.quota.providerBackoffSeconds >= 5 && cfg.quota.providerBackoffSeconds <= 600), 'quota.providerBackoffSeconds must be 5..600');
+  if (cfg.quota.accountPools != null) {
+    must(typeof cfg.quota.accountPools === 'object' && !Array.isArray(cfg.quota.accountPools), 'quota.accountPools must be an object mapping provider -> profile IDs[]');
+    for (const [provId, pool] of Object.entries(cfg.quota.accountPools)) {
+      must(getProvider(provId), `Unknown provider '${provId}' in quota.accountPools`);
+      must(Array.isArray(pool) && pool.length > 0 && pool.every((id) => typeof id === 'string' && id.trim().length > 0), `quota.accountPools.${provId} must be a non-empty array of profile IDs`);
+      pool.forEach((id) => safeToken(id, `quota.accountPools.${provId}`));
+    }
+  }
+  must(cfg.quota.loadBalanceStrategy == null || ['highest_remaining', 'round_robin'].includes(cfg.quota.loadBalanceStrategy), "quota.loadBalanceStrategy must be 'highest_remaining' or 'round_robin'");
+  must(cfg.quota.rebalanceThresholdPercent == null || (Number.isFinite(cfg.quota.rebalanceThresholdPercent) && cfg.quota.rebalanceThresholdPercent >= 1 && cfg.quota.rebalanceThresholdPercent <= 50), 'quota.rebalanceThresholdPercent must be 1..50');
+  if (cfg.previewBranch != null) {
+    safeToken(cfg.previewBranch, 'previewBranch');
+    must(!['main', 'master'].includes(cfg.previewBranch.toLowerCase()), "previewBranch must not be 'main' or 'master'");
+  }
   must(Number.isFinite(cfg.quota.stopRemainingPercent) && cfg.quota.stopRemainingPercent >= 1 && cfg.quota.stopRemainingPercent < 100, 'quota.stopRemainingPercent must be 1..99');
   must(Number.isFinite(cfg.quota.dispatchRemainingPercent) && cfg.quota.dispatchRemainingPercent >= cfg.quota.stopRemainingPercent && cfg.quota.dispatchRemainingPercent < 100, 'quota.dispatchRemainingPercent must be >= stopRemainingPercent and < 100');
   must(Number.isInteger(cfg.quota.pollSeconds) && cfg.quota.pollSeconds >= 15 && cfg.quota.pollSeconds <= 120, 'quota.pollSeconds must be 15..120');

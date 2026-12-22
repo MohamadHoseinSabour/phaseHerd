@@ -51,6 +51,7 @@ mock.module('../src/quota.mjs', {
       };
     },
     formatQuotaBlockers: (b) => b.map((x) => `${x.name} (reset: ${x.resetAt || 'unknown'})`).join('; '),
+    selectPoolAccount: () => null,
   },
 });
 

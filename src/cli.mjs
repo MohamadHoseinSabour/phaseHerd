@@ -8,12 +8,14 @@ import {
   leadRequestCommand,
   pauseWorkflow,
   planUpgrade,
+  promoteMainCommand,
   reopenPhaseCommand,
   runDashboard,
   runUninstall,
   showStatus,
   startWorkflow,
   stopWorkflow,
+  syncPreviewCommand,
 } from './lifecycle.mjs';
 import { providerCapabilitiesSummary } from './providers/index.mjs';
 
@@ -71,6 +73,8 @@ Commands:
   stop                      Safely stop the controller and project execution (preserves state)
   resume                    Restore team sessions automatically and continue from checkpoint
   lead-request <action>     Validated Tech Lead bridge request (status, pause, resume, stop, etc.)
+  sync-preview              Sync approved phases into the consolidated preview branch (pre-main)
+  promote-main              Explicitly merge APPROVED preview branch into main (never auto-pushes)
   retry <job-id>            Advanced: queue targeted retry for an idle, unaccepted job
   recover <action> <target> Advanced: retry | rebind | recover-agents | verify-retry | lead-consult | escalate-task | replan-task | reopen-phase
   dashboard                 Launch the localhost-only management dashboard
@@ -224,6 +228,14 @@ export async function main(argv = process.argv.slice(2)) {
       enqueueControl({ projectDir, action, target: target ? target.trim() : null });
       return;
     }
+
+    case 'sync-preview':
+      syncPreviewCommand({ projectDir });
+      return;
+
+    case 'promote-main':
+      promoteMainCommand({ projectDir });
+      return;
 
     case 'dashboard':
       await runDashboard({ projectDir });

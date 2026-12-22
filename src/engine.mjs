@@ -4,10 +4,11 @@ import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { atomicWrite, clean, git, head, must, readJson, resolveBin, sleep, spawnArgsFor } from './core.mjs';
 import { captureSessionId, herdrExec, listAgents, liveFor, ready, readVisible, sendPrompt, sendSoftInterrupt } from './herdr.mjs';
-import { evaluateQuotaGate, formatQuotaBlockers, probeQuotas } from './quota.mjs';
+import { evaluateQuotaGate, formatQuotaBlockers, probeQuotas, selectPoolAccount } from './quota.mjs';
 import { buildFastFixPlan, phasePlan, reviewSlices, roadmap, scoped, shaOK, str } from './plan.mjs';
 import { createEscalationAgent, createWorker, ensureTree, projection, provision, reprofileWorker } from './provision.mjs';
-import { reconcileTeam, resetReconcileBackoff } from './reconcile.mjs';
+import { reconcileTeam, resetReconcileBackoff, switchAgentAccount } from './reconcile.mjs';
+import { syncPreviewBranch } from './preview.mjs';
 import {
   applyPriorityReorder,
   archiveLeadRequest,
@@ -513,16 +514,45 @@ export async function engine(store, s, cfg, opts = {}) {
 
   async function dispatch(j, ls) {
     if (j.status !== 'pending') return false;
-    const a = agent(j.agent);
+    let a = agent(j.agent);
     if (!ready(lookup(a, ls))) {
       issue(j, 'Agent not verified and ready', 'session');
       return false;
     }
     if (!(await gate(ls))) return false;
+    // Quota-aware opt-in account pool rebalancing (never interrupts focused Lead or busy jobs).
+    const liveBefore = lookup(a, ls);
+    const poolCfg = cfg.quota?.accountPools?.[a.provider];
+    const allowBalance = Array.isArray(poolCfg) && poolCfg.length >= 2 && j.kind !== 'intro' && !(a.role === 'lead' && liveBefore?.focused === true);
+    if (allowBalance && cachedQuota) {
+      s.rrCounters ??= {};
+      const choice = selectPoolAccount(a, cfg, cachedQuota, opts.profiles, s.rrCounters);
+      if (choice) {
+        const adapter = getProvider(a.provider);
+        if (adapter) {
+          if (typeof choice.nextCursor === 'number') s.rrCounters[a.provider] = choice.nextCursor;
+          const sw = await switchAgentAccount(s, a, choice, adapter, save, {
+            pollAttempts: opts.reconcilePollAttempts ?? 15,
+            pollDelayMs: opts.reconcilePollDelayMs ?? 1000,
+            restartInPane: a.mode !== 'headless',
+          });
+          if (!sw.restarted && a.mode !== 'headless') {
+            issue(j, `Switched ${a.label} to account '${choice.profileId}', awaiting Herdr readiness`, 'session');
+            return false;
+          }
+          const freshLs = listAgents();
+          if (!ready(lookup(a, freshLs))) {
+            issue(j, `Agent ${a.label} not ready after account switch`, 'session');
+            return false;
+          }
+        }
+      }
+    }
     if (blockedAccountKeys.has(a.accountKey)) {
       issue(j, `Account quota unavailable for ${a.label} (${a.accountKey}); waiting for recovery`, 'quota');
       return false;
     }
+    j.accountProfile = a.profileId || 'default';
     j.attempt++;
     j.sentAt = Date.now();
     j.status = 'intent';
@@ -970,6 +1000,19 @@ export async function engine(store, s, cfg, opts = {}) {
           save('lead-consult-window', { until: s.leadConsultUntil });
         } else if (c.action === 'retry') {
           retry(s.jobs[c.target], ls, 'operator requested');
+        } else if (c.action === 'sync-preview') {
+          const approved = Array.isArray(s.phases) ? s.phases : [];
+          must(approved.length > 0, 'No approved phases yet to sync to preview branch');
+          const latestSha = approved[approved.length - 1].sha;
+          const pv = syncPreviewBranch({ ...s, candidate: latestSha }, cfg, (ev, d) => {
+            if (d?.branch) s.previewBranch = d.branch;
+            if (d?.sha) s.previewSha = d.sha;
+            save(ev, d);
+          });
+          s.previewBranch = pv.branch;
+          s.previewSha = pv.sha;
+          save('preview-branch-synced', pv);
+          result = pv.error ? pv.error : `Synced ${pv.branch} -> ${String(pv.sha).slice(0, 8)}`;
         } else if (c.action === 'verify-retry') {
           const v = s.verifications?.[c.target];
           must(v && ['failed', 'intent'].includes(v.status), 'No failed/uncertain verification');
@@ -1449,6 +1492,20 @@ export async function engine(store, s, cfg, opts = {}) {
     v.status = 'success';
     save('verification-success', { key });
     return true;
+  }
+
+  // Ensure preview branch reflects the latest approved phase for upgraded v1.0.x/v1.1.0 runs.
+  if (Array.isArray(s.phases) && s.phases.length > 0 && !s.previewSha) {
+    const latestApproved = s.phases[s.phases.length - 1];
+    if (latestApproved?.sha) {
+      try {
+        syncPreviewBranch({ ...s, candidate: latestApproved.sha }, cfg, (ev, d) => {
+          s.previewBranch = d?.branch || cfg.previewBranch || 'pre-main';
+          s.previewSha = d?.sha || latestApproved.sha;
+          save(ev, d);
+        });
+      } catch {}
+    }
   }
 
   // Rehydrate read-only projection from authoritative SQLite before any dispatch.
@@ -1998,6 +2055,14 @@ export async function engine(store, s, cfg, opts = {}) {
           save('phase-approved', { phase: phase().id, sha: s.candidate });
         }
         store.backup(`phase-${phase().id}`);
+        // Consolidate every approved phase into the single `pre-main` preview branch (never touches main).
+        try {
+          const pv = syncPreviewBranch(s, cfg, save);
+          if (pv.updated) console.log(`Preview branch updated: ${pv.branch} -> ${pv.sha.slice(0, 8)}`);
+          else if (pv.error) console.log(`Preview branch note: ${pv.error}`);
+        } catch (e) {
+          save('preview-branch-error', { error: e.message });
+        }
         move('NEXT');
       } else if (s.stage === 'NEXT') {
         checkHead();
@@ -2068,8 +2133,12 @@ export async function engine(store, s, cfg, opts = {}) {
         );
         if (r) {
           s.final = summary;
+          if (approved) {
+            try { syncPreviewBranch(s, cfg, save); } catch (e) { save('preview-branch-error', { error: e.message }); }
+          }
           move('COMPLETE');
           console.log(`Final evidence: ${path.join(dir, 'final.json')}`);
+          if (approved) console.log(`Preview branch '${s.previewBranch || cfg.previewBranch || 'pre-main'}' ready. Promote to main when ready: phaseherd promote-main`);
           return;
         }
       } else if (s.stage === 'COMPLETE') {

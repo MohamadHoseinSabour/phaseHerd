@@ -29,6 +29,7 @@ import { collectQuotaTargets, evaluateQuotaGate, probeQuotas } from './quota.mjs
 import { initialAgents, projection } from './provision.mjs';
 import { resetReconcileBackoff } from './reconcile.mjs';
 import { submitLeadRequestFile, teamStatusPath, writeTeamStatusSnapshot } from './lead-bridge.mjs';
+import { getPreviewBranchInfo, promotePreviewToMain, syncPreviewBranch } from './preview.mjs';
 import { engine } from './engine.mjs';
 import { runConfigure } from './configure.mjs';
 import { dashboard } from './dashboard.mjs';
@@ -503,6 +504,68 @@ export function reopenPhaseCommand({ projectDir = process.cwd(), phase } = {}) {
   if (res.archivedJobKey) console.log(`  Archived final job: ${res.archivedJobKey}`);
   console.log(`\nNext step:\n  phaseherd resume`);
   return res;
+}
+
+export function syncPreviewCommand({ projectDir = process.cwd() } = {}) {
+  const cfg = loadProjectConfig(projectDir);
+  const res = withProjectLockOrQueue(projectDir, 'sync-preview', null, (db) => {
+    const s = db.load();
+    const approved = Array.isArray(s.phases) ? s.phases : [];
+    must(approved.length > 0, 'No approved phases exist yet to publish to preview branch.');
+    const latestApprovedSha = s.stage === 'COMPLETE' && s.final?.verdict === 'APPROVED'
+      ? s.final.candidate
+      : approved[approved.length - 1].sha;
+    const saved = syncPreviewBranch(
+      { ...s, candidate: latestApprovedSha },
+      cfg,
+      (ev, d) => {
+        if (d?.branch) s.previewBranch = d.branch;
+        if (d?.sha) s.previewSha = d.sha;
+        db.save(s, ev, d);
+      }
+    );
+    s.previewBranch = saved.branch;
+    s.previewSha = saved.sha;
+    db.save(s, 'preview-branch-synced', saved);
+    return { queued: false, ...saved };
+  });
+  if (res.queued) {
+    console.log(`Active controller detected; preview branch sync will run automatically on phase approval.`);
+  } else if (res.error) {
+    console.log(`Preview branch note: ${res.error}`);
+  } else {
+    console.log(`Preview branch '${res.branch}' synced to ${String(res.sha).slice(0, 8)} (approved phases only).`);
+    console.log(`Inspect: git log --oneline ${res.branch} | Push preview: git push origin ${res.branch}`);
+  }
+  return res;
+}
+
+export function promoteMainCommand({ projectDir = process.cwd() } = {}) {
+  const cfg = loadProjectConfig(projectDir);
+  const res = withProjectLockOrQueue(projectDir, 'promote-main', null, (db) => {
+    const s = db.load();
+    const out = promotePreviewToMain(s, cfg, (ev, d) => db.save(s, ev, d));
+    return { queued: false, ...out };
+  });
+  if (res.queued) {
+    console.log(`Cannot promote while controller is actively running. Run 'phaseherd stop' first.`);
+  } else {
+    console.log(`Promoted '${res.fromBranch}' (${String(res.fromSha).slice(0, 8)}) into '${res.toBranch}' (${String(res.sha).slice(0, 8)}).`);
+    console.log(`No automatic push was performed. Push manually when ready: git push origin ${res.toBranch}`);
+  }
+  return res;
+}
+
+export function previewStatusCommand({ projectDir = process.cwd() } = {}) {
+  const cfg = loadProjectConfig(projectDir);
+  const db = openCurrentStore(projectDir);
+  try {
+    const info = getPreviewBranchInfo(db.load(), cfg);
+    console.log(JSON.stringify(info, null, 2));
+    return info;
+  } finally {
+    db.close();
+  }
 }
 
 export async function runDashboard({ projectDir = process.cwd() } = {}) {

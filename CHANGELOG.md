@@ -2,6 +2,20 @@
 
 All notable changes to PhaseHerd are documented in this file.
 
+## [1.2.0] — 2026-12-22
+
+Quota-aware multi-account pool load balancing, consolidated `pre-main` preview branch for approved phases (with explicit `promote-main`), and interactive visual Control Center dashboard with live SVG workflow schematic, per-agent response inspector, and direct Tech Lead chat.
+
+### Added
+- **Opt-In Quota-Aware Account Pool Load Balancing (`src/quota.mjs`, `src/config.mjs`, `src/reconcile.mjs`, `src/engine.mjs`)**: Configure `quota.accountPools` (e.g., `{ "codex": ["gpt-01", "gpt-02"] }`), `quota.loadBalanceStrategy` (`"highest_remaining"` default or `"round_robin"`), and `quota.rebalanceThresholdPercent` (default `15`). Probes standby pool accounts (deduplicated), rebalances idle roles before dispatch when the active account drops low or lags behind, clears per-account `sessionId` safely on switch, preserves `accountSwitchHistory`, never leaves the authorized pool, and never interrupts focused Tech Lead or active jobs.
+- **Consolidated `pre-main` Preview Branch (`src/preview.mjs`, `src/engine.mjs`, `src/lifecycle.mjs`, `src/cli.mjs`)**: Every approved phase automatically fast-forwards a single preview branch (default `pre-main`, configurable via `previewBranch`; never `main`/`master`) so users can browse, review, and push all approved code from one branch while keeping `main` untouched. Refuses non-fast-forward overwrites on divergent user commits and protects dirty working trees. Adds `phaseherd sync-preview` and owner-explicit `phaseherd promote-main` (only allowed after `COMPLETE / APPROVED`).
+- **Interactive Visual Control Center Dashboard (`src/dashboard.mjs`)**:
+  - **Live SVG Team Workflow Schematic** with animated handoff edges and color-coded status nodes (pulsing green `working`, blue `idle`/`done`, amber `blocked`, red `unverified`, gray `retired`).
+  - **Clickable Agent Inspector (`GET /agent?name=...`)** displaying live account/profile/model/session info, task history, **sanitized structured reports** (summaries, decisions, advice, findings, commits), and optional secret-redacted visible terminal tail.
+  - **Direct Tech Lead Chat (`POST /chat`)** with persisted history (`lead-chat.jsonl`) and quick-action buttons (`Status Report`, `Pause`, `Resume`, `Stop`), strictly protected by `Host`, `Origin`, and constant-time `X-Local-Token`.
+  - **Preview Branch (`pre-main`) Card**, **Multi-Account Pool Quota Cards** with rebalance history, and **Task/Response Handoff Timeline**.
+- **Test Suite `tests/v120.mjs`** covering account pools, quota-aware balancing, account switching, `pre-main` sync/divergence protection, explicit `promote-main`, secret redaction, and dashboard `/agent` & `/chat` authorization.
+
 ## [1.1.0] — 2026-12-22
 
 Autonomous team lifecycle and user experience redesign: single Tech Lead conversational interface, automatic Herdr session reconciliation, global `pause`/`stop`/`resume` controls with honest drain reporting, centralized quota reset/policy management, 12-state operational model, and delegation policy.

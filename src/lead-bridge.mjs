@@ -321,6 +321,12 @@ export function buildTeamStatusSnapshot(s, store, operationalState, cfg = null) 
       replansUsed: (s.replanHistory || []).length,
       reopensUsed: (s.reopenHistory || []).length,
     },
+    previewBranch: {
+      branch: cfg?.previewBranch || s.previewBranch || 'pre-main',
+      sha: s.previewSha || null,
+      promotedToMain: s.promotedToMain || null,
+    },
+    accountSwitchHistory: (s.accountSwitchHistory || []).slice(-10),
     pendingAuthorizations: (s.pendingAuthorizations || []).filter((p) => p.status === 'pending'),
     grantedAuthorizations: (s.grantedAuthorizations || []).filter((g) => g.active !== false),
     requirementUpdates: (s.requirementUpdates || []).slice(-10),

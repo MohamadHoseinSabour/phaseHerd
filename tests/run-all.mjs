@@ -16,6 +16,7 @@ const suites = [
   { file: 'reopen-engine.mjs', args: ['--experimental-test-module-mocks', '--test'], env: {} },
   { file: 'v110-lifecycle.mjs', args: [], env: {} },
   { file: 'v110-engine.mjs', args: ['--experimental-test-module-mocks', '--test'], env: {} },
+  { file: 'v120.mjs', args: [], env: {} },
   { file: 'doctor.mjs', args: [], env: {} },
   { file: 'dashboard.mjs', args: [], env: {} },
   { file: 'guard.mjs', args: [], env: {} },
