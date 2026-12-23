@@ -5,7 +5,10 @@ import { clean, git, head, must, normalizePathCmp } from './core.mjs';
 import { buildFastFixPlan, overlap, phasePlan, shaOK } from './plan.mjs';
 
 export function effectiveMaxReviewRounds(s, cfg, phase = phaseId(s)) {
-  const base = Number.isInteger(cfg?.maxReviewRounds) ? cfg.maxReviewRounds : 3;
+  const override = Number.isInteger(s?.reviewLimitOverride) && s.reviewLimitOverride >= 1 && s.reviewLimitOverride <= 6
+    ? s.reviewLimitOverride
+    : null;
+  const base = override ?? (Number.isInteger(cfg?.maxReviewRounds) ? cfg.maxReviewRounds : 3);
   const extra = phase ? Math.max(0, Number(s?.reviewRoundExtensions?.[phase]) || 0) : 0;
   return base + extra;
 }
@@ -536,7 +539,7 @@ export function summarizeOperationalState(s) {
   const jobs = Object.values(s.jobs || {});
   const activeJobs = jobs.filter((j) => ['intent', 'sent'].includes(j.status));
   const auxBusy = activeJobs.filter((j) => ['supervise', 'advice'].includes(j.kind));
-  const troubled = activeJobs.filter((j) => j.issue && !['supervise', 'advice'].includes(j.kind));
+  const troubled = activeJobs.filter((j) => j.issue && !['supervise', 'advice', 'owner-brief'].includes(j.kind));
   if (troubled.some((j) => j.issueKind === 'session')) {
     return makeOpState('restoring_agents', troubled.find((j) => j.issueKind === 'session').issue, { recoverable: true });
   }
@@ -578,7 +581,7 @@ export function summarizeRunStatus(s) {
   const leadAttention = s.leadAttention || null;
   const jobs = Object.values(s.jobs || {});
   const activeJobs = jobs.filter((j) => ['intent', 'sent'].includes(j.status));
-  const troubled = activeJobs.filter((j) => j.issue && !['supervise', 'advice'].includes(j.kind));
+  const troubled = activeJobs.filter((j) => j.issue && !['supervise', 'advice', 'owner-brief'].includes(j.kind));
   const auxBusy = activeJobs.filter((j) => ['supervise', 'advice'].includes(j.kind));
   const replansUsed = countReplansUsed(s);
   const operationalState = summarizeOperationalState(s);

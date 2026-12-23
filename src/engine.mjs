@@ -17,6 +17,7 @@ import {
   recordAuthorizationRequest,
   resolveAuthorization,
   validateLeadRequest,
+  writeProactiveLeadMessage,
   writeTeamStatusSnapshot,
 } from './lead-bridge.mjs';
 import { newDuplicates, refreshMemoryIncremental } from './memory.mjs';
@@ -26,6 +27,7 @@ import {
   buildRecoveryEvidence,
   canRequestScopeReplan,
   canUseWorkerBase,
+  classifyBlocker,
   detectScopeConflict,
   effectiveMaxReviewRounds,
   installRecoveryPlan,
@@ -193,6 +195,179 @@ export async function engine(store, s, cfg, opts = {}) {
       console.log(`ATTENTION: ${m}`);
     }
   };
+
+  function strictnessNote() {
+    const mode = s.reviewStrictness || cfg.reviewStrictness || 'balanced';
+    if (mode === 'mvp') {
+      return ' Review strictness is MVP: return CHANGES_REQUIRED ONLY for real correctness bugs, security issues, data integrity risks, broken production routes/integration, or failing required tests. Treat minor documentation wording, cosmetic formatting, or nitpicks as non-blocking notes in summary.';
+    }
+    if (mode === 'strict') {
+      return ' Review strictness is STRICT: enforce full commercial-grade rigor across code, edge cases, tests, documentation, accessibility, and wording consistency.';
+    }
+    return ' Review strictness is BALANCED: enforce correctness, security, integration, tests, and material spec mismatches; avoid trivial stylistic nitpicks.';
+  }
+
+  function supersedeStalePhaseAuxJobs(approvedPhaseId) {
+    if (!approvedPhaseId) return 0;
+    const prefixStr = `p-${approvedPhaseId}-`;
+    let count = 0;
+    for (const j of Object.values(s.jobs || {})) {
+      if (!['supervise', 'advice', 'owner-brief'].includes(j.kind)) continue;
+      if (['accepted', 'superseded'].includes(j.status)) continue;
+      const belongs = j.id?.startsWith(prefixStr) || (typeof j.target === 'string' && j.target.startsWith(prefixStr));
+      if (!belongs) continue;
+      j.status = 'superseded';
+      j.supersededBy = `phase-approved:${approvedPhaseId}`;
+      j.supersededAt = Date.now();
+      delete j.issue;
+      delete j.issueAt;
+      delete j.issueKind;
+      count++;
+    }
+    if (count > 0) save('phase-aux-superseded', { phase: approvedPhaseId, count });
+    return count;
+  }
+
+  async function briefOwner(key, event, summaryText, actions = [], { urgent = false, dispatchLead = true, inputSha = null } = {}) {
+    if (cfg.proactiveLeadBriefs === false) return false;
+    s.briefedSignatures ??= [];
+    if (s.briefedSignatures.includes(key)) return false;
+    s.briefedSignatures.push(key);
+    if (s.briefedSignatures.length > 100) s.briefedSignatures = s.briefedSignatures.slice(-100);
+    const briefId = `brief-${createHash('sha256').update(String(key)).digest('hex').slice(0, 12)}`;
+    const lead = role('lead');
+    const cleanActions = Array.isArray(actions) ? actions.slice(0, 6) : [];
+    writeProactiveLeadMessage(dir, {
+      id: briefId,
+      text: summaryText,
+      accountProfile: lead?.profileId || null,
+      actions: cleanActions,
+      event,
+      urgent,
+    });
+    save('owner-briefed', { key, event, briefId, urgent });
+    if (dispatchLead && lead && !s.manualPause && !s.stopRequested && !blockedAccountKeys.has(lead.accountKey) && s.quotaState?.status !== 'exhausted') {
+      const busyLead = Object.values(s.jobs || {}).some(
+        (k) => k.agent === lead.name && ['pending', 'intent', 'sent'].includes(k.status) && k.kind !== 'intro'
+      );
+      const freshLs = listAgents();
+      if (!busyLead && ready(lookup(lead, freshLs))) {
+        const replyPath = path.join(dir, 'lead-chat-replies', `${briefId}.json`);
+        const sha = inputSha || s.candidate || s.baseline || '0'.repeat(40);
+        const lj = createJob(
+          briefId,
+          'owner-brief',
+          lead,
+          sha,
+          `Proactive owner briefing (${event}): ${summaryText}\nRead ${path.join(dir, 'team-status.json')} (and latest findings/evidence if relevant). Explain the situation clearly and concisely in ${reportLang === 'fa' ? 'Persian' : reportLang} as the owner's Tech Lead, and highlight the recommended option button(s). Atomically write UTF-8 JSON {"id":"${briefId}","at":"<ISO>","role":"lead","proactive":true,"urgent":${Boolean(urgent)},"event":${JSON.stringify(event)},"accountProfile":${JSON.stringify(lead.profileId || 'default')},"text":"<your concise briefing>","actions":${JSON.stringify(cleanActions)}} to ${JSON.stringify(replyPath)}. Also write reportPath JSON {"jobId":"${briefId}","attempt":<attempt>,"inputSha":"${sha}","status":"DONE","summary":"briefing delivered"}. Do NOT edit source code, state, or dispatch agents.`,
+          { event, briefId, urgent }
+        );
+        try {
+          await dispatch(lj, freshLs);
+        } catch {}
+      }
+    }
+    return true;
+  }
+
+  async function advanceOwnerBriefs(ls) {
+    for (const j of Object.values(s.jobs || {})) {
+      if (j.kind !== 'owner-brief' || !['intent', 'sent'].includes(j.status)) continue;
+      const a = agent(j.agent);
+      const l = lookup(a, ls);
+      const r = readReport(j);
+      if (r && ready(l)) {
+        accept(j, r);
+        continue;
+      }
+      if (ready(l) && Date.now() - (j.sentAt || j.createdAt || 0) > cfg.idleGraceSeconds * 1000) {
+        // Never stall or supervise a briefing job; deterministic fallback message is already visible.
+        j.status = 'accepted';
+        j.report = { status: 'DONE', summary: 'Fallback briefing retained (Lead ended idle)' };
+        save('owner-brief-finalized', { id: j.id });
+      }
+    }
+  }
+
+  function applyReviewLimitSetting(target, source) {
+    const n = Number(target);
+    must(Number.isInteger(n) && n >= 1 && n <= 6, 'Review limit must be an integer between 1 and 6');
+    s.reviewLimitOverride = n;
+    save('review-limit-updated', { limit: n, source });
+    const eff = effectiveMaxReviewRounds(s, cfg);
+    return `Review round limit set to ${n} (effective max: ${eff})`;
+  }
+
+  function applyStrictnessSetting(target, source) {
+    must(['strict', 'balanced', 'mvp'].includes(target), "Strictness must be 'strict', 'balanced', or 'mvp'");
+    s.reviewStrictness = target;
+    save('review-strictness-updated', { strictness: target, source });
+    return `Review strictness set to '${target}'`;
+  }
+
+  function applyClearCooldown(target, ls, source) {
+    const t = (target || 'all').trim();
+    const cleared = [];
+    const requeued = [];
+    if (t === 'all') {
+      for (const j of Object.values(s.jobs || {})) {
+        if (j.cooldownUntil || j.issueKind === 'provider_cooldown') {
+          delete j.cooldownUntil;
+          clearIssue(j);
+          cleared.push(j.id);
+        }
+      }
+      delete s.providerBackoff;
+    } else {
+      const j = s.jobs?.[t];
+      must(j, `Unknown job '${t}'`);
+      delete j.cooldownUntil;
+      const a = agent(j.agent);
+      const prov = a?.provider || j.provider;
+      if (prov && s.providerBackoff?.provider === prov) delete s.providerBackoff;
+      if (j.issueKind === 'provider_cooldown') {
+        clearIssue(j);
+        cleared.push(j.id);
+      }
+      if (
+        ['intent', 'sent'].includes(j.status) &&
+        !readReport(j) &&
+        a &&
+        ready(lookup(a, ls)) &&
+        j.attempt < 1 + cfg.maxRetries
+      ) {
+        j.status = 'pending';
+        j.body += '\nRecovery: provider cooldown cleared; check provider availability and complete assigned work.';
+        delete j.blockedSince;
+        requeued.push(j.id);
+      }
+    }
+    save('provider-cooldown-cleared', { target: t, cleared, requeued, source });
+    return requeued.length
+      ? `Cleared cooldown and re-queued: ${requeued.join(', ')}`
+      : (cleared.length ? `Cleared cooldown for: ${cleared.join(', ')}` : `Cleared provider cooldown (${t})`);
+  }
+
+  async function briefReviewLimit(p, maxRounds, findings, fromLabel = 'بازبینی فاز') {
+    if (!p) return;
+    const fList = Array.isArray(findings) ? findings : [];
+    const preview = fList
+      .slice(0, 3)
+      .map((f, i) => `${i + 1}) ${typeof f === 'string' ? f : f?.message || JSON.stringify(f)}`)
+      .join('\n');
+    const txt = `پروژه در ${fromLabel} برای فاز «${p.title || p.id}» به سقف بازبینی (${s.revision}/${maxRounds}) رسید.\n${preview ? `ایرادهای باقی‌مانده:\n${preview}\n` : ''}برای ادامه یکی از گزینه‌های زیر را انتخاب کنید یا در چت دستور دهید:`;
+    await briefOwner(
+      `review-limit:${p.id}:r${s.revision}:max${maxRounds}`,
+      'REVIEW_LIMIT',
+      txt,
+      [
+        { label: 'دور بعدی همین فاز', action: 'reopen-phase', target: p.id, style: 'good' },
+        { label: 'سقف بازبینی ۶', action: 'set-review-limit', target: '6', style: 'chip' },
+        { label: 'بازبینی MVP', action: 'set-strictness', target: 'mvp', style: 'chip' },
+      ],
+      { urgent: true, dispatchLead: true, inputSha: s.candidate }
+    );
+  }
 
   function updateMemory() {
     const idx = refreshMemoryIncremental(s.candidatePath, cfg.codeMemory || {}, currentMemory);
@@ -369,6 +544,13 @@ export async function engine(store, s, cfg, opts = {}) {
           recoveredReady: false,
         };
         save('quota-paused', { onExhausted, blockedAccounts: blocked.map((b) => ({ accountKey: b.accountKey, remaining: b.remaining, resetAt: b.resetAt })) });
+        await briefOwner(
+          `quota-paused:${[...blockedAccountKeys].sort().join(',')}:${blocked.map((b) => b.resetAt || '').join(',')}`,
+          'quota-paused',
+          `پروژه به‌دلیل کاهش سهمیه متوقف شد.\nاکانت(های) درگیر: ${summary}\nبعد از بازگشت سهمیه، روی «ادامه / بازیابی» بزنید یا دستور دهید.`,
+          [{ label: 'ادامه / بازیابی', action: 'resume', target: null, style: 'good' }],
+          { urgent: true, dispatchLead: false }
+        );
       }
       if (onExhausted === 'continue_independent') {
         const affected = [...blockedAccountKeys];
@@ -677,6 +859,12 @@ export async function engine(store, s, cfg, opts = {}) {
       save('dispatch-sent', { id: j.id, attempt: j.attempt });
       return true;
     } catch {
+      if (j.kind === 'owner-brief') {
+        j.status = 'accepted';
+        j.report = { status: 'DONE', summary: 'Fallback briefing retained (Lead delivery unavailable)' };
+        save('owner-brief-fallback-retained', { id: j.id });
+        return false;
+      }
       issue(j, 'Delivery uncertain; do not resend while agent may be working', 'uncertain');
       return false;
     }
@@ -698,6 +886,15 @@ export async function engine(store, s, cfg, opts = {}) {
     if (r && ready(l)) {
       if (r.status === 'BLOCKED' && !allowBlock) {
         issue(j, r.summary || 'Agent reported BLOCKED', 'report');
+        if (classifyBlocker(j, r, s.protectedPaths || []).kind === 'environment') {
+          await briefOwner(
+            `env-blocker:${j.id}:a${j.attempt}`,
+            'waiting_environment',
+            `تسک «${j.id}» به‌دلیل مشکل محیطی/سرویس بیرونی متوقف شده است:\n${r.summary || j.issue}\nپس از رفع مشکل محیطی (مثل دیتابیس یا داکر) می‌توانید تست را دوباره اجرا کنید.`,
+            [{ label: 'دوباره تست کن', action: 'retry', target: j.id, style: 'good' }],
+            { urgent: true, dispatchLead: true, inputSha: j.inputSha }
+          );
+        }
         return null;
       }
       try {
@@ -733,6 +930,16 @@ export async function engine(store, s, cfg, opts = {}) {
             s.providerBackoff = { provider: 'opencode', until: cd.until, reason: cd.reason };
             issue(j, cd.reason, 'provider_cooldown');
             save('provider-cooldown-detected', { id: j.id, provider: 'opencode', until: new Date(cd.until).toISOString(), reason: cd.reason });
+            await briefOwner(
+              `cooldown:${j.id}:a${j.attempt}`,
+              'provider_cooldown',
+              `سرویس OpenCode روی تسک «${j.id}» موقتاً در حالت محدودیت نرخ قرار گرفت (${cd.reason}).\nسیستم به‌صورت امن منتظر می‌ماند تا کردیت پولی مصرف نشود. اگر آی‌پی یا محدودیت برطرف شده می‌توانید الان دوباره چک کنید.`,
+              [
+                { label: 'الان دوباره چک کن', action: 'clear-cooldown', target: j.id, style: 'good' },
+                { label: 'پاک‌کردن همهٔ کول‌داون‌ها', action: 'clear-cooldown', target: 'all', style: 'chip' },
+              ],
+              { urgent: true, dispatchLead: false, inputSha: j.inputSha }
+            );
             return null;
           }
         } catch {}
@@ -756,6 +963,15 @@ export async function engine(store, s, cfg, opts = {}) {
       }
       return null;
     }
+    // Keep provider_cooldown intact even when OpenCode returns idle while its rate-limit timer is still active.
+    if (j.issueKind === 'provider_cooldown' && j.cooldownUntil && Date.now() < j.cooldownUntil) {
+      return null;
+    }
+    if (j.issueKind === 'provider_cooldown' && j.cooldownUntil && Date.now() >= j.cooldownUntil) {
+      delete j.cooldownUntil;
+      if (s.providerBackoff?.provider === a.provider) delete s.providerBackoff;
+      clearIssue(j);
+    }
     j.blockedSince = null;
     if (ready(l) && Date.now() - j.sentAt > cfg.idleGraceSeconds * 1000) {
       issue(j, 'Idle without a valid completion report', 'idle');
@@ -763,7 +979,7 @@ export async function engine(store, s, cfg, opts = {}) {
     return null;
   }
 
-  const auxiliary = (j) => ['supervise', 'advice'].includes(j.kind);
+  const auxiliary = (j) => ['supervise', 'advice', 'owner-brief'].includes(j.kind);
 
   function retry(j, ls, reason, advice = '') {
     must(j && ['intent', 'sent'].includes(j.status) && !auxiliary(j), 'Only an unaccepted primary job may be retried');
@@ -790,6 +1006,10 @@ export async function engine(store, s, cfg, opts = {}) {
     delete j.issueAt;
     delete j.issueKind;
     delete j.blockedSince;
+    delete j.cooldownUntil;
+    if (j.agent && agent(j.agent)?.provider && s.providerBackoff?.provider === agent(j.agent).provider) {
+      delete s.providerBackoff;
+    }
     save('targeted-retry', { id: j.id, attempt: j.attempt + 1, reason });
     console.log(`RETRY queued: ${j.id}`);
   }
@@ -890,6 +1110,18 @@ export async function engine(store, s, cfg, opts = {}) {
         });
         save('awaiting-owner-decision', { id: j.id, reason: j.issue });
         note(`Recoverable wait: ${j.id} reached retry limit (${j.attempt} attempts). Preserved state; awaiting Tech Lead/owner decision.`);
+        const rlActions = [
+          ...(j.kind === 'worker' ? [{ label: 'بازبرنامه‌ریزی تسک', action: 'replan-task', target: j.id, style: 'good' }] : []),
+          { label: 'تلاش مجدد', action: 'retry', target: j.id, style: 'chip' },
+          { label: 'مکث پروژه', action: 'pause', target: null, style: 'warn' },
+        ];
+        await briefOwner(
+          `retry-limit:${j.id}:${sig}`,
+          'retry-limit-reached',
+          `تسک «${j.id}» بعد از ${j.attempt} تلاش هنوز به نتیجه نرسیده است:\n${j.issue}\nوضعیت پروژه محفوظ است؛ یکی از گزینه‌های زیر را انتخاب کنید.`,
+          rlActions,
+          { urgent: true, dispatchLead: false, inputSha: j.inputSha }
+        );
         continue;
       }
       // Deterministic first-idle retry: save a Supervisor LLM turn on a clean first idle exit with no report.
@@ -1144,6 +1376,12 @@ export async function engine(store, s, cfg, opts = {}) {
           projection(s);
           result = `Reopened ${res.phase} r${res.previousRevision}->r${res.newRevision} (${res.stage}, max=${res.effectiveMaxReviewRounds})`;
           console.log(`REOPENED: ${result}`);
+        } else if (c.action === 'set-review-limit') {
+          result = applyReviewLimitSetting(c.target, 'operator');
+        } else if (c.action === 'set-strictness') {
+          result = applyStrictnessSetting(c.target, 'operator');
+        } else if (c.action === 'clear-cooldown') {
+          result = applyClearCooldown(c.target, ls, 'operator');
         } else if (c.action === 'escalate-task') {
           const j = s.jobs[c.target];
           must(j && j.kind === 'worker' && ['intent', 'sent', 'pending'].includes(j.status), 'Only an unaccepted worker job can be escalated');
@@ -1265,6 +1503,12 @@ export async function engine(store, s, cfg, opts = {}) {
           const res = reopenPhaseTransactional(store, s, cfg, req.target, { source: 'lead', verifyGit: true });
           projection(s);
           result = res;
+        } else if (req.action === 'set-review-limit') {
+          result = applyReviewLimitSetting(req.target, 'lead');
+        } else if (req.action === 'set-strictness') {
+          result = applyStrictnessSetting(req.target, 'lead');
+        } else if (req.action === 'clear-cooldown') {
+          result = applyClearCooldown(req.target, ls, 'lead');
         } else if (req.action === 'escalate-task') {
           store.enqueue('escalate-task', req.target);
           result = `Escalation queued for ${req.target}`;
@@ -1669,6 +1913,7 @@ export async function engine(store, s, cfg, opts = {}) {
       if (changedStatus) save('agent-status');
       await processLeadRequests(ls);
       await commands(ls);
+      await advanceOwnerBriefs(ls);
 
       // Handle explicit STOP cleanly: drain executing agents, report honesty, exit loop.
       if (s.stopRequested) {
@@ -1988,8 +2233,8 @@ export async function engine(store, s, cfg, opts = {}) {
           'review-slice',
           role('reviewer'),
           s.candidate,
-          `Review slice ${s.sliceIndex + 1} of phase ${phase().id} against base ${s.phaseBase}. Exact candidate ${s.candidate}. Inspect files ${JSON.stringify(slice.files.map((f) => f.file))}. No code edits. Approve slice only if no blocking findings.`,
-          { slice: s.sliceIndex + 1 }
+          `Review slice ${s.sliceIndex + 1} of phase ${phase().id} against base ${s.phaseBase}. Exact candidate ${s.candidate}. Inspect files ${JSON.stringify(slice.files.map((f) => f.file))}. No code edits. Approve slice only if no blocking findings.${strictnessNote()}`,
+          { slice: s.sliceIndex + 1, reviewStrictness: s.reviewStrictness || cfg.reviewStrictness || 'balanced' }
         );
         const r = await progress(j, ls, (rep) => {
           must(['APPROVED', 'CHANGES_REQUIRED'].includes(rep.status) && str(rep.summary) && validTests(rep) && Array.isArray(rep.findings) && candidate() === j.inputSha, 'Invalid slice review evidence');
@@ -2015,6 +2260,7 @@ export async function engine(store, s, cfg, opts = {}) {
               };
               move('REVIEW_LIMIT');
               note(`Slice review round limit reached (${s.revision}/${maxRounds}) for phase ${phase().id}. Run 'phaseherd recover reopen-phase ${phase().id}' to authorize another review round and continue.`);
+              await briefReviewLimit(phase(), maxRounds, r.findings, `بازبینی بخش ${s.sliceIndex + 1}`);
             } else {
               s.findings = r.findings;
               s.revision++;
@@ -2047,7 +2293,8 @@ export async function engine(store, s, cfg, opts = {}) {
           'review',
           role('reviewer'),
           s.candidate,
-          `Independently review phase ${phase().id} diff ${s.phaseBase}..${s.candidate}. Use accepted slice reviews in controller state when present; verify acceptance criteria, scope, quality, security, tests, and architecture. Inspect ${s.duplicateReport} and disposition every duplicate candidate. Do not edit code. Run feasible checks with exact exit codes.`
+          `Independently review phase ${phase().id} diff ${s.phaseBase}..${s.candidate}. Use accepted slice reviews in controller state when present; verify acceptance criteria, scope, quality, security, tests, and architecture. Inspect ${s.duplicateReport} and disposition every duplicate candidate. Do not edit code. Run feasible checks with exact exit codes.${strictnessNote()}`,
+          { reviewStrictness: s.reviewStrictness || cfg.reviewStrictness || 'balanced' }
         );
         const r = await progress(j, ls, (rep) => {
           const okStatus = ['APPROVED', 'CHANGES_REQUIRED'].includes(rep.status);
@@ -2089,6 +2336,7 @@ export async function engine(store, s, cfg, opts = {}) {
               };
               move('REVIEW_LIMIT');
               note(`Review round limit reached (${s.revision}/${maxRounds}) for phase ${phase().id}. Run 'phaseherd recover reopen-phase ${phase().id}' to authorize another review round and continue.`);
+              await briefReviewLimit(phase(), maxRounds, r.findings, 'بازبینی کامل');
             } else {
               s.findings = r.findings;
               s.revision++;
@@ -2132,6 +2380,7 @@ export async function engine(store, s, cfg, opts = {}) {
           continue;
         }
         note(`Review round limit reached (${s.revision}/${maxRounds}) for phase ${p?.id || 'current'}. Run 'phaseherd recover reopen-phase ${p?.id || '<phase-id>'}' (or raise maxReviewRounds) to authorize another review round.`);
+        await briefReviewLimit(p, maxRounds, s.findings, 'بازبینی فاز');
       } else if (s.stage === 'PHASE_VERIFY') {
         checkHead();
         must(s.currentReview.sha === s.candidate, 'Review SHA mismatch');
@@ -2171,13 +2420,24 @@ export async function engine(store, s, cfg, opts = {}) {
         }
         store.backup(`phase-${phase().id}`);
         // Consolidate every approved phase into the single `pre-main` preview branch (never touches main).
+        let pvInfo = null;
         try {
           const pv = syncPreviewBranch(s, cfg, save);
+          pvInfo = pv;
           if (pv.updated) console.log(`Preview branch updated: ${pv.branch} -> ${pv.sha.slice(0, 8)}`);
           else if (pv.error) console.log(`Preview branch note: ${pv.error}`);
         } catch (e) {
           save('preview-branch-error', { error: e.message });
         }
+        supersedeStalePhaseAuxJobs(phase().id);
+        const nextPhase = s.roadmap?.[s.phaseIndex + 1];
+        await briefOwner(
+          `phase-approved:${phase().id}:${s.candidate.slice(0, 8)}`,
+          'phase-approved',
+          `فاز «${phase().title || phase().id}» تأیید شد و روی برنچ ${pvInfo?.branch || s.previewBranch || cfg.previewBranch || 'pre-main'} قرار گرفت (${String(pvInfo?.sha || s.candidate).slice(0, 8)}).\n${nextPhase ? `فاز بعدی: ${nextPhase.title || nextPhase.id}` : 'همهٔ فازهای نقشهٔ راه تکمیل شده‌اند و آمادهٔ بررسی نهایی هستیم.'}`,
+          [{ label: 'مکث پروژه', action: 'pause', target: null, style: 'warn' }],
+          { urgent: false, dispatchLead: false, inputSha: s.candidate }
+        );
         move('NEXT');
       } else if (s.stage === 'NEXT') {
         checkHead();

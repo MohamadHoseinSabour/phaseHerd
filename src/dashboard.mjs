@@ -41,6 +41,17 @@ function readChatHistory(stateDir, limit = 40) {
             at: r.at || new Date().toISOString(),
             role: 'lead',
             accountProfile: r.accountProfile || null,
+            proactive: Boolean(r.proactive),
+            urgent: Boolean(r.urgent),
+            event: r.event || null,
+            actions: Array.isArray(r.actions)
+              ? r.actions.slice(0, 6).map((a) => ({
+                  label: redactSecrets(String(a?.label || '')).slice(0, 80),
+                  action: String(a?.action || ''),
+                  target: a?.target == null ? null : String(a.target),
+                  style: a?.style === 'warn' ? 'warn' : a?.style === 'good' ? 'good' : 'chip',
+                })).filter((a) => a.label && a.action)
+              : [],
             text: redactSecrets(r.text.trim()).slice(0, 8000),
           });
         }
@@ -63,6 +74,7 @@ function readChatHistory(stateDir, limit = 40) {
     } catch {}
   }
   for (const extra of replies.values()) base.push(extra);
+  base.sort((a, b) => String(a.at || '').localeCompare(String(b.at || '')));
   return base.slice(-limit);
 }
 
@@ -108,7 +120,7 @@ function buildFlowTimeline(s) {
     .slice(0, 30)
     .map((j) => {
       let from = 'Controller';
-      if (j.kind === 'supervise') from = 'Controller';
+      if (j.kind === 'supervise' || j.kind === 'owner-brief') from = 'Controller';
       else if (j.kind === 'advice') from = j.supervisorReport ? 'Supervisor' : (j.strategyAdvice ? 'Strategist' : 'Controller');
       else if (j.kind === 'worker') from = 'Strategist';
       else if (j.kind === 'review' || j.kind === 'review-slice') from = 'Integration';
@@ -159,6 +171,9 @@ export function sanitizeDashboardState(s, db, cfg = null) {
     approved: (s.phases || []).map((p) => ({ id: p.id, title: p.title, sha: p.sha, tag: p.tag })),
     paused: s.paused || null,
     leadAttention: s.leadAttention || null,
+    reviewStrictness: s.reviewStrictness || cfg?.reviewStrictness || 'balanced',
+    reviewLimitOverride: s.reviewLimitOverride ?? null,
+    proactiveLeadBriefs: cfg?.proactiveLeadBriefs !== false,
     replan: s.replanRequest || s.replan || null,
     lastReconcile: s.lastReconcile || null,
     accountPools: cfg?.quota?.accountPools || {},
@@ -433,6 +448,9 @@ svg text{font-family:system-ui,-apple-system,Segoe UI,sans-serif;user-select:non
 .msg{padding:7px 10px;border-radius:9px;font-size:12.5px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;text-align:start;unicode-bidi:plaintext}
 .msg.user{background:#1d3b66;align-self:flex-end;max-width:88%}
 .msg.lead{background:#16302a;border:1px solid #245749;align-self:flex-start;max-width:92%}
+.msg.lead.proactive{border-color:#3b82f6;background:#132642}
+.msg.lead.urgent{border-color:#f59e0b;background:#3a2812}
+.msg-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
 .msg.err{background:#4f211c;border:1px solid #8a372f}
 .chat-input{display:flex;gap:7px}
 pre.term{background:#090f1b;border:1px solid #223048;border-radius:8px;padding:10px;font-size:11.5px;line-height:1.4;max-height:260px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;direction:ltr;text-align:left;color:#cbd5e1}
@@ -453,6 +471,7 @@ pre.term{background:#090f1b;border:1px solid #223048;border-radius:8px;padding:1
     <button id="stop" class="warn">${t.stop}</button>
     <button id="recover">${t.recoverAgents}</button>
     <button id="sync-pv">${t.syncPreview}</button>
+    <button id="notif-toggle" class="chip" title="Toggle browser notifications">🔔</button>
     <span id="message"></span>
   </div>
 </header>
@@ -530,6 +549,23 @@ const svgEl=(tag,attrs={})=>{const x=document.createElementNS('http://www.w3.org
 let busy=false;
 let selectedAgent=null;
 let lastState=null;
+const baseTitle=document.title;
+let unreadCount=0;
+let seenLeadIds=null;
+let notifEnabled=false;
+try{notifEnabled=localStorage.getItem('ph_notif')==='1'&&typeof Notification!=='undefined'&&Notification.permission==='granted';}catch{}
+function syncNotifBtn(){const b=el('notif-toggle');if(!b)return;b.textContent=notifEnabled?'🔔':'🔕';b.style.opacity=notifEnabled?'1':'0.65';}
+syncNotifBtn();
+el('notif-toggle').onclick=async()=>{
+  if(typeof Notification==='undefined'){tx(el('message'),isRtl?'مرورگر از اعلان پشتیبانی نمی‌کند':'Browser notifications unavailable');return;}
+  if(notifEnabled){notifEnabled=false;try{localStorage.setItem('ph_notif','0');}catch{}syncNotifBtn();return;}
+  const perm=await Notification.requestPermission();
+  notifEnabled=(perm==='granted');
+  try{localStorage.setItem('ph_notif',notifEnabled?'1':'0');}catch{}
+  syncNotifBtn();
+  tx(el('message'),notifEnabled?(isRtl?'اعلان مرورگر فعال شد':'Notifications enabled'):(isRtl?'مجوز اعلان داده نشد':'Notification permission denied'));
+};
+window.addEventListener('focus',()=>{unreadCount=0;document.title=baseTitle;});
 
 async function command(action,target){
   if(busy)return;
@@ -702,21 +738,49 @@ async function refresh(){
       [isRtl?'وظیفه فعال':'Active Task',s.currentTask?s.currentTask.id:'—'],
       [isRtl?'فازهای تأییدشده':'Approved',s.approved.length+' / '+(s.total||0)],
       [isRtl?'پیش‌نمایش':'Preview',s.preview?.branch+': '+(s.preview?.sha?s.preview.sha.slice(0,7):'—')],
+      [isRtl?'سخت‌گیری بازبینی':'Strictness',(s.reviewStrictness||'balanced').toUpperCase()+(s.reviewLimitOverride?' (max '+s.reviewLimitOverride+')':'')],
       [isRtl?'مرحله داخلی':'Stage',s.stage]
     ];
     el('metrics').replaceChildren(...metrics.map(([k,v])=>{const m=node('div',null,'metric');m.append(node('small',k),node('b',v));return m;}));
 
     renderWorkflow(s);
 
-    // Chat log
+    // Chat log + unread/notification pings for proactive Lead briefings
     const chat=el('chat-log');
     const items=s.leadChat||[];
+    const leadIds=items.filter(m=>m.role==='lead'&&!m.error).map(m=>m.id);
+    if(seenLeadIds===null){seenLeadIds=new Set(leadIds);}
+    else{
+      for(const m of items){
+        if(m.role==='lead'&&!m.error&&!seenLeadIds.has(m.id)){
+          seenLeadIds.add(m.id);
+          if(document.hidden||!document.hasFocus()){
+            unreadCount++;
+            document.title='('+unreadCount+') '+baseTitle;
+          }
+          if(notifEnabled&&typeof Notification!=='undefined'&&Notification.permission==='granted'){
+            try{new Notification(m.urgent?(isRtl?'PhaseHerd — نیاز به تصمیم':'PhaseHerd — Action Needed'):'PhaseHerd Tech Lead',{body:String(m.text||'').slice(0,180)});}catch{}
+          }
+        }
+      }
+    }
     if(!items.length)chat.replaceChildren(node('small',isRtl?'هنوز پیامی ارسال نشده. از اینجا مستقیم با Tech Lead گفتگو کنید.':'No messages yet. Chat directly with your Tech Lead here.'));
     else{
       chat.replaceChildren(...items.map(m=>{
-        const label=m.role==='user'?'You: ':'Lead'+(m.accountProfile?' ('+m.accountProfile+')':'')+': ';
-        const d=node('div',label+m.text,'msg '+(m.role==='user'?'user':m.error?'err':'lead'));
+        const label=m.role==='user'?'You: ':'Lead'+(m.accountProfile?' ('+m.accountProfile+')':'')+(m.proactive?' • '+(m.event||'alert'):'')+': ';
+        const cls='msg '+(m.role==='user'?'user':m.error?'err':('lead'+(m.urgent?' urgent':m.proactive?' proactive':'')));
+        const d=node('div',null,cls);
         d.setAttribute('dir','auto');
+        d.append(node('span',label+m.text));
+        if(Array.isArray(m.actions)&&m.actions.length){
+          const bar=node('div',null,'msg-actions');
+          for(const act of m.actions){
+            const btn=node('button',act.label,act.style==='good'?'good chip':act.style==='warn'?'warn chip':'chip');
+            btn.onclick=()=>command(act.action,act.target??undefined);
+            bar.append(btn);
+          }
+          d.append(bar);
+        }
         return d;
       }));
       chat.scrollTop=chat.scrollHeight;
@@ -793,7 +857,7 @@ async function refresh(){
       const st=node('span',j.integrated?'integrated':j.status,'badge '+(j.integrated||j.status==='accepted'?'ok':j.issue?'alert':'idle'));
       const actions=node('div',null,'actions');
       const btn=node('button',${JSON.stringify(t.retry)},'chip');
-      btn.disabled=!j.issue||!['intent','sent'].includes(j.status)||['intro','final','supervise','advice'].includes(j.kind);
+      btn.disabled=!j.issue||!['intent','sent'].includes(j.status)||['intro','final','supervise','advice','owner-brief'].includes(j.kind);
       btn.onclick=e=>{e.stopPropagation();command('retry',j.id);};
       actions.append(btn);
       if(j.kind==='worker'&&j.issue&&['intent','sent'].includes(j.status)&&s.stage==='WORK'){
@@ -962,7 +1026,7 @@ export async function dashboard(db, cfg, project) {
       req.on('end', () => {
         try {
           const body = JSON.parse(raw);
-          if (!['pause', 'stop', 'resume', 'retry', 'recover-agents', 'sync-preview', 'lead-consult', 'replan-task', 'reopen-phase', 'approve-auth', 'deny-auth'].includes(body.action)) {
+          if (!['pause', 'stop', 'resume', 'retry', 'recover-agents', 'sync-preview', 'lead-consult', 'replan-task', 'reopen-phase', 'set-review-limit', 'set-strictness', 'clear-cooldown', 'approve-auth', 'deny-auth'].includes(body.action)) {
             throw Error('Invalid control action');
           }
           const id = db.enqueue(body.action, body.target || null);

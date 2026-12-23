@@ -39,6 +39,9 @@ export const ALLOWED_LEAD_ACTIONS = [
   'reopen-phase',
   'escalate-task',
   'verify-retry',
+  'set-review-limit',
+  'set-strictness',
+  'clear-cooldown',
   'update-requirements',
   'update-priority',
   'request-authorization',
@@ -55,7 +58,7 @@ export const FORBIDDEN_LEAD_ACTIONS = [
   'force-push',
 ];
 
-const TARGET_REQUIRED = new Set(['retry', 'replan-task', 'reopen-phase', 'escalate-task', 'verify-retry']);
+const TARGET_REQUIRED = new Set(['retry', 'replan-task', 'reopen-phase', 'escalate-task', 'verify-retry', 'set-review-limit', 'set-strictness']);
 
 export const leadRequestsDir = (stateDir) => path.join(stateDir, 'lead-requests');
 export const leadProcessedDir = (stateDir) => path.join(stateDir, 'lead-requests', 'processed');
@@ -326,6 +329,10 @@ export function buildTeamStatusSnapshot(s, store, operationalState, cfg = null) 
       sha: s.previewSha || null,
       promotedToMain: s.promotedToMain || null,
     },
+    reviewPolicy: {
+      strictness: s.reviewStrictness || cfg?.reviewStrictness || 'balanced',
+      maxReviewRoundsOverride: s.reviewLimitOverride ?? null,
+    },
     accountSwitchHistory: (s.accountSwitchHistory || []).slice(-10),
     pendingAuthorizations: (s.pendingAuthorizations || []).filter((p) => p.status === 'pending'),
     grantedAuthorizations: (s.grantedAuthorizations || []).filter((g) => g.active !== false),
@@ -342,3 +349,31 @@ export function writeTeamStatusSnapshot(s, store, operationalState, cfg = null) 
   atomicWrite(teamStatusPath(s.stateDir), snap);
   return snap;
 }
+
+export function writeProactiveLeadMessage(stateDir, { id, text, accountProfile = null, actions = [], event = null, urgent = false }) {
+  if (!stateDir || !id || !text) return null;
+  const dir = path.join(stateDir, 'lead-chat-replies');
+  fs.mkdirSync(dir, { recursive: true });
+  const filePath = path.join(dir, `${id}.json`);
+  const payload = {
+    id,
+    at: new Date().toISOString(),
+    role: 'lead',
+    proactive: true,
+    urgent: Boolean(urgent),
+    event: event || null,
+    accountProfile: accountProfile || null,
+    text: String(text).slice(0, 6000),
+    actions: Array.isArray(actions)
+      ? actions.slice(0, 6).map((a) => ({
+          label: String(a.label || '').slice(0, 80),
+          action: String(a.action || ''),
+          target: a.target == null ? null : String(a.target),
+          style: a.style === 'warn' ? 'warn' : a.style === 'good' ? 'good' : 'chip',
+        })).filter((a) => a.label && a.action)
+      : [],
+  };
+  atomicWrite(filePath, payload);
+  return { filePath, payload };
+}
+

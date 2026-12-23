@@ -18,6 +18,7 @@ const suites = [
   { file: 'v110-engine.mjs', args: ['--experimental-test-module-mocks', '--test'], env: {} },
   { file: 'v120.mjs', args: [], env: {} },
   { file: 'v130-stress.mjs', args: [], env: {} },
+  { file: 'v140.mjs', args: ['--experimental-test-module-mocks', '--test'], env: {} },
   { file: 'doctor.mjs', args: [], env: {} },
   { file: 'dashboard.mjs', args: [], env: {} },
   { file: 'guard.mjs', args: [], env: {} },

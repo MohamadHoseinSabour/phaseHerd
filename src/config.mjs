@@ -74,6 +74,8 @@ export function createDefaultConfig({
     leadDirectConsult: true,
     leadDirectConsultMinutes: 20,
     leadStrictIdleGuard: false,
+    proactiveLeadBriefs: true,
+    reviewStrictness: 'balanced', // 'strict' | 'balanced' | 'mvp'
     autoReconcile: true,
     autoScopeReplan: true,
     maxScopeReplansPerPhase: 2,
@@ -237,6 +239,8 @@ export function validateConfig(cfg, { profiles = null, requireAgyConfirm = false
   must(cfg.leadDirectConsult == null || typeof cfg.leadDirectConsult === 'boolean', 'leadDirectConsult must be boolean');
   must(cfg.leadDirectConsultMinutes == null || (Number.isInteger(cfg.leadDirectConsultMinutes) && cfg.leadDirectConsultMinutes >= 1 && cfg.leadDirectConsultMinutes <= 60), 'leadDirectConsultMinutes must be 1..60');
   must(cfg.leadStrictIdleGuard == null || typeof cfg.leadStrictIdleGuard === 'boolean', 'leadStrictIdleGuard must be boolean');
+  must(cfg.proactiveLeadBriefs == null || typeof cfg.proactiveLeadBriefs === 'boolean', 'proactiveLeadBriefs must be boolean');
+  must(cfg.reviewStrictness == null || ['strict', 'balanced', 'mvp'].includes(cfg.reviewStrictness), "reviewStrictness must be 'strict', 'balanced', or 'mvp'");
   must(cfg.autoReconcile == null || typeof cfg.autoReconcile === 'boolean', 'autoReconcile must be boolean');
   must(cfg.autoScopeReplan == null || typeof cfg.autoScopeReplan === 'boolean', 'autoScopeReplan must be boolean');
   must(cfg.maxScopeReplansPerPhase == null || (Number.isInteger(cfg.maxScopeReplansPerPhase) && cfg.maxScopeReplansPerPhase >= 1 && cfg.maxScopeReplansPerPhase <= 5), 'maxScopeReplansPerPhase must be 1..5');

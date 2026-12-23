@@ -2,6 +2,27 @@
 
 All notable changes to PhaseHerd are documented in this file.
 
+## [1.4.0] — 2026-12-23
+
+Proactive Agentic Tech Lead release: two-way owner briefings with clickable Dashboard action chips, validated Lead-to-Controller problem-solving controls, configurable review strictness, and OpenCode cooldown / stale-aux cleanups.
+
+### Added
+- **Proactive Tech Lead Briefings (`briefOwner` / `owner-brief`)**: Deduplicated (`briefedSignatures`, capped at 100) notifications written atomically to `lead-chat-replies/` for `REVIEW_LIMIT`, `waiting_environment`, `provider_cooldown`, `phase-approved`, `quota-paused`, and `retry-limit-reached`. Immediately posts a deterministic Persian summary with clickable option chips even if Tech Lead is offline/busy, and dispatches a lightweight `owner-brief` job when Tech Lead is verified idle and quota permits. Controlled via `proactiveLeadBriefs` (default `true`).
+- **Validated Problem-Solving Actions (`src/lead-bridge.mjs`, `src/store.mjs`, `src/engine.mjs`, `src/dashboard.mjs`)**:
+  - `set-review-limit` (`1..6`): Updates `s.reviewLimitOverride` and lets `REVIEW_LIMIT` advance immediately without manual reopen commands.
+  - `set-strictness` (`strict` | `balanced` | `mvp`): Updates `s.reviewStrictness` (passed directly into Reviewer job specs/prompts so `mvp` focuses on correctness, security, data integrity, and real broken routes rather than minor doc wording nitpicks).
+  - `clear-cooldown` (`<jobId>` | `all`): Clears `cooldownUntil`, `s.providerBackoff`, and `provider_cooldown`, safely re-queuing idle incomplete jobs under `maxRetries`.
+- **Dashboard Action Chips, Unread Badge & Notifications (`src/dashboard.mjs`)**:
+  - Renders clickable resolution buttons underneath proactive Lead chat bubbles.
+  - Adds a header `🔔` toggle for optional browser `Notification` alerts plus unread `(N)` title badge when the tab is hidden.
+  - Displays current `reviewStrictness` (and `reviewLimitOverride`) in the top metrics bar.
+- **Test Suite (`tests/v140.mjs`)**: Covers proactive briefing payloads, `readChatHistory` metadata preservation, `lead-bridge` validation for new actions, `effectiveMaxReviewRounds` override, Dashboard `POST /control` security + action buttons, OpenCode cooldown persistence on `idle`, `retry()` clearing cooldown, `set-review-limit` unblocking `REVIEW_LIMIT`, `clear-cooldown`, and `PHASE_VERIFY` superseding stale auxiliary jobs.
+
+### Fixed
+- **OpenCode `provider_cooldown` Preserved While `idle` (`src/engine.mjs`)**: Keeps `issueKind: 'provider_cooldown'` intact while `cooldownUntil > Date.now()` instead of overwriting it with `'idle'`, and clears it automatically once expired.
+- **`retry()` Clears Stale Cooldown (`src/engine.mjs`)**: Deletes `j.cooldownUntil` and matching `s.providerBackoff` on explicit retry.
+- **Stale Auxiliary Job Cleanup on Phase Approval (`src/engine.mjs`)**: Automatically marks unaccepted `supervise`, `advice`, and `owner-brief` jobs from an approved phase as `superseded` during `PHASE_VERIFY`.
+
 ## [1.3.0] — 2026-12-23
 
 Comprehensive reliability hardening release driven by analysis of 6,793 real-world production events on Windows + PowerShell 5.1 + Herdr 0.9.5.

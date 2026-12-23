@@ -268,7 +268,10 @@ test('engine: review limit enters recoverable REVIEW_LIMIT, reopen authorizes r4
   assert.equal(s.final.verdict, 'APPROVED');
   assert.equal(s.phases.length, 2);
   assert.equal(s.revision, 4);
-  assert.deepEqual(dispatched, ['p-p03-r3-review', 'p-p03-r4-task-fastfix-r4', 'p-p03-r4-review', 'final-r2']);
+  assert.deepEqual(
+    dispatched.filter((id) => !id.startsWith('brief-')),
+    ['p-p03-r3-review', 'p-p03-r4-task-fastfix-r4', 'p-p03-r4-review', 'final-r2']
+  );
   assert.ok(db.events(200).some((e) => e.event === 'phase-reopened'));
   assert.ok(clean(r.candidatePath));
   assert.ok(fs.existsSync(path.join(r.stateDir, 'final.json')));

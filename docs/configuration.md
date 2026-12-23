@@ -94,3 +94,8 @@ Existing v1.0.x `.phaseherd/config.json` files continue to validate unchanged:
   ```
   PhaseHerd never chooses profiles outside your configured pool, never switches providers, and never interrupts active jobs or a focused Tech Lead conversation.
 - `previewBranch` (string, default `"pre-main"`): Single branch where every approved phase is automatically fast-forwarded for convenient inspection and manual GitHub preview pushes. Cannot be `"main"` or `"master"`. After `COMPLETE / APPROVED`, run `phaseherd promote-main` to merge into `main`.
+
+## Proactive Tech Lead & Review Strictness Options (v1.4.0, optional & backward-compatible)
+
+- `proactiveLeadBriefs` (boolean, default `true`): When `true`, the controller posts deduplicated proactive Tech Lead briefings with clickable option chips into the Dashboard chat for `REVIEW_LIMIT`, `waiting_environment`, `provider_cooldown`, `phase-approved`, `quota-paused`, and `retry-limit-reached`.
+- `reviewStrictness` (`"strict"` | `"balanced"` default | `"mvp"`): Controls reviewer strictness injected into `review` and `review-slice` prompts. Can also be changed live from the Dashboard or Tech Lead via `set-strictness`.
