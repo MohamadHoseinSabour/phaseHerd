@@ -5,7 +5,7 @@ set -euo pipefail
 # NOTE: Windows PowerShell (install.ps1) is the primary supported installer platform.
 # This script verifies SHA-256 checksums and never requires root or gh CLI.
 
-VERSION="1.2.6"
+VERSION="1.3.0"
 REPO="MohamadHoseinSabour/phaseHerd"
 INSTALL_ROOT="${PHASEHERD_INSTALL_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/phaseherd-cli}"
 BIN_DIR="${HOME}/.local/bin"

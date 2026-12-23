@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { atomicWrite, clean, git, head, must, readJson, resolveBin, sleep, spawnArgsFor } from './core.mjs';
+import { atomicWrite, clean, git, head, must, normalizePsArray, normalizeReportArrays, readJson, resolveBin, sleep, spawnArgsFor } from './core.mjs';
+export { normalizePsArray, normalizeReportArrays };
 import { captureSessionId, herdrExec, listAgents, liveFor, ready, readVisible, sendPrompt, sendSoftInterrupt } from './herdr.mjs';
 import { evaluateQuotaGate, formatQuotaBlockers, probeQuotas, selectPoolAccount } from './quota.mjs';
 import { buildFastFixPlan, phasePlan, reviewSlices, roadmap, scoped, shaOK, str } from './plan.mjs';
@@ -49,26 +50,27 @@ const ancestry = (cwd, a, b) => {
 const changed = (cwd, a, b) =>
   git(cwd, 'diff', '--no-renames', '--name-only', '-z', a, b).split('\0').filter(Boolean);
 
-function isPsWrapper(v) {
-  if (!v || typeof v !== 'object' || Array.isArray(v) || !Array.isArray(v.value)) return false;
-  const keys = Object.keys(v);
-  return keys.every((k) => k === 'value' || k === 'Count') && (v.Count == null || v.Count === v.value.length);
-}
-
-// Unwrap Windows PowerShell 5.1 ConvertTo-Json array wrappers ({ value: [...], Count: N }
-// or single-element [{ value: [...], Count: N }]) strictly without relaxing validation.
-export function normalizePsArray(v) {
-  if (isPsWrapper(v)) return v.value;
-  if (Array.isArray(v) && v.length === 1 && isPsWrapper(v[0])) return v[0].value;
-  return v;
-}
-
-export function normalizeReportArrays(r) {
-  if (!r || typeof r !== 'object') return r;
-  for (const field of ['tests', 'findings', 'duplicateDispositions', 'unrunChecks', 'phases', 'tasks', 'coverage']) {
-    if (field in r) r[field] = normalizePsArray(r[field]);
+// Detect OpenCode free-tier rate-limit / cooldown messages from live visible pane text
+// so the controller pauses calmly in waiting_provider instead of burning paid Codex quota.
+export function detectOpenCodeCooldown(text) {
+  const s = String(text || '');
+  if (!/(free usage exceeded|rate limit exceeded|quota exceeded.*retry|try again in\s+\d+)/i.test(s)) {
+    return null;
   }
-  return r;
+  let ms = 10 * 60000;
+  const h = s.match(/(\d+)\s*(?:h|hour|hours)\b/i);
+  const m = s.match(/(\d+)\s*(?:m|min|minute|minutes)\b/i);
+  const sec = s.match(/(\d+)\s*(?:s|sec|second|seconds)\b/i);
+  if (h || m || sec) {
+    ms = ((Number(h?.[1]) || 0) * 3600 + (Number(m?.[1]) || 0) * 60 + (Number(sec?.[1]) || 0)) * 1000;
+    ms = Math.max(30000, Math.min(2 * 3600000, ms));
+  }
+  return {
+    provider: 'opencode',
+    cooldownMs: ms,
+    until: Date.now() + ms,
+    reason: `OpenCode free-tier rate limit active (retry in ~${Math.ceil(ms / 60000)}m)`,
+  };
 }
 
 const validTests = (r) =>
@@ -607,6 +609,10 @@ export async function engine(store, s, cfg, opts = {}) {
       architectureMemory: path.join(dir, 'architecture-memory.json'),
       taskMemory: path.join(dir, 'task-memory.json'),
       memoryTool: path.join(s.kit, 'src', 'memory.mjs'),
+      writeReportHelper: `node "${path.join(s.kit, 'bin', 'phaseherd.mjs')}" helper write-report --spec "${specPath}" --input <draft.json>`,
+      commitHelper: (j.kind === 'worker' || j.kind === 'merge-repair')
+        ? `node "${path.join(s.kit, 'bin', 'phaseherd.mjs')}" helper commit --spec "${specPath}" --message "<commit message>"`
+        : null,
     };
     atomicWrite(specPath, spec);
     save('dispatch-intent', { id: j.id, attempt: j.attempt });
@@ -704,8 +710,39 @@ export async function engine(store, s, cfg, opts = {}) {
       }
     }
     if (j.kind === 'intro') return null;
+    // Recover from transient 'uncertain' prompt delivery without stalling forever.
+    if (j.issueKind === 'uncertain') {
+      if (l.agent_status === 'working' || r) {
+        clearIssue(j);
+      } else if (ready(l) && Date.now() - (j.issueAt || j.sentAt || 0) > cfg.idleGraceSeconds * 1000 && !j.uncertainRetried) {
+        j.uncertainRetried = true;
+        j.status = 'pending';
+        clearIssue(j);
+        save('uncertain-delivery-recovered', { id: j.id, attempt: j.attempt });
+        return null;
+      }
+    }
     if (l.agent_status === 'working') {
-      if (Date.now() - j.sentAt > cfg.jobTimeoutMinutes * 60000) {
+      // Detect OpenCode free-tier countdowns early to avoid burning Codex quota on Supervisor/Strategist.
+      if (a.provider === 'opencode' && a.mode !== 'headless' && Date.now() - (j.lastCooldownProbeAt || 0) > 20000) {
+        j.lastCooldownProbeAt = Date.now();
+        try {
+          const cd = detectOpenCodeCooldown(readVisible(a.name, 16));
+          if (cd) {
+            j.cooldownUntil = cd.until;
+            s.providerBackoff = { provider: 'opencode', until: cd.until, reason: cd.reason };
+            issue(j, cd.reason, 'provider_cooldown');
+            save('provider-cooldown-detected', { id: j.id, provider: 'opencode', until: new Date(cd.until).toISOString(), reason: cd.reason });
+            return null;
+          }
+        } catch {}
+      }
+      if (j.issueKind === 'provider_cooldown' && j.cooldownUntil && Date.now() >= j.cooldownUntil) {
+        delete j.cooldownUntil;
+        if (s.providerBackoff?.provider === 'opencode') delete s.providerBackoff;
+        clearIssue(j);
+      }
+      if (Date.now() - j.sentAt > cfg.jobTimeoutMinutes * 60000 && j.issueKind !== 'provider_cooldown') {
         issue(j, 'Job exceeded timeout; inspect active tool before retry', 'timeout');
       } else if (j.issueKind === 'idle' || j.issueKind === 'blocked') {
         clearIssue(j);
@@ -733,7 +770,10 @@ export async function engine(store, s, cfg, opts = {}) {
     const a = agent(j.agent);
     must(ready(lookup(a, ls)), 'Target must be verified idle/done; do not interrupt or duplicate an active job');
     const r = readReport(j);
-    must(!r || r.status === 'BLOCKED' || j.issueKind === 'invalid', 'A valid completion report is present; controller must validate it instead of retrying');
+    must(
+      !r || r.status === 'BLOCKED' || ['invalid', 'report', 'provider_cooldown'].includes(j.issueKind),
+      'A valid completion report is present; controller must validate it instead of retrying'
+    );
     if (j.kind === 'worker' && detectScopeConflict(j, r, s.protectedPaths || [])) {
       throw Error('Task has a scope/dependency conflict; retrying the unchanged scope cannot resolve it. Use recover replan-task instead');
     }
@@ -796,6 +836,7 @@ export async function engine(store, s, cfg, opts = {}) {
         ['sent', 'intent'].includes(j.status) &&
         !['intro', 'final', 'session'].includes(j.kind) &&
         j.issueKind !== 'session' &&
+        j.issueKind !== 'provider_cooldown' &&
         (!s.replanRequest || (s.stage === 'RECOVERY_PLAN' && j.recoveryPlan === true))
     );
     for (const j of troubled) {
@@ -1710,7 +1751,7 @@ export async function engine(store, s, cfg, opts = {}) {
         );
         if (j.status === 'pending') await dispatch(j, ls);
         if (fs.existsSync(requestFile) && ready(lookup(role('lead'), ls))) {
-          const r = readJson(requestFile);
+          const r = readJson(requestFile, { normalizeArrays: true });
           must(str(r.objective) && Array.isArray(r.acceptance) && r.acceptance.length > 0 && r.acceptance.every(str), 'Invalid request.json');
           s.request = r;
           j.status = 'accepted';

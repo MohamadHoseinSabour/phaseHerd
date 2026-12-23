@@ -159,7 +159,7 @@ export async function startWorkflow({ projectDir = process.cwd(), checkOnly = fa
   const pointer = currentPointerPath(projectDir);
   fs.mkdirSync(root, { recursive: true });
   const accountKeys = collectQuotaTargets(cfg, profiles).map((t) => t.accountKey);
-  const release = acquireRunLocks(globalStateRoot(), root, accountKeys, projectDir);
+  const release = acquireRunLocks(globalStateRoot(), root, accountKeys, projectDir, { waitMs: resume ? 5000 : 0 });
   let db;
   try {
     let s;

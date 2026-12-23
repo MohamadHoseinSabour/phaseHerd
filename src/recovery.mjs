@@ -453,6 +453,7 @@ const OP_LABELS = {
   restoring_agents: { en: 'Restoring agents', fa: 'در حال بازیابی ایجنت‌ها' },
   waiting_quota: { en: 'Waiting for quota', fa: 'در انتظار سهمیه' },
   waiting_provider: { en: 'Waiting for provider', fa: 'در انتظار سرویس‌دهنده' },
+  waiting_environment: { en: 'Waiting for environment', fa: 'در انتظار پیش‌نیاز محیطی (مثل Docker/PostgreSQL)' },
   recovering_failure: { en: 'Recovering from failure', fa: 'در حال بازیابی خطا' },
   waiting_authorization: { en: 'Waiting for user authorization', fa: 'در انتظار تأیید کاربر' },
   reviewing: { en: 'Reviewing', fa: 'در حال بازبینی مستقل' },
@@ -543,8 +544,12 @@ export function summarizeOperationalState(s) {
     const t = troubled.find((j) => ['human_approval', 'protected_path'].includes(classifyBlocker(j, null, s.protectedPaths || []).kind));
     return makeOpState('waiting_authorization', t.issue, { recoverable: true });
   }
-  if (troubled.some((j) => classifyBlocker(j, null, s.protectedPaths || []).kind === 'provider_failure')) {
-    const t = troubled.find((j) => classifyBlocker(j, null, s.protectedPaths || []).kind === 'provider_failure');
+  if (troubled.some((j) => classifyBlocker(j, null, s.protectedPaths || []).kind === 'environment')) {
+    const t = troubled.find((j) => classifyBlocker(j, null, s.protectedPaths || []).kind === 'environment');
+    return makeOpState('waiting_environment', t.issue, { recoverable: true });
+  }
+  if (troubled.some((j) => j.issueKind === 'provider_cooldown' || classifyBlocker(j, null, s.protectedPaths || []).kind === 'provider_failure')) {
+    const t = troubled.find((j) => j.issueKind === 'provider_cooldown' || classifyBlocker(j, null, s.protectedPaths || []).kind === 'provider_failure');
     return makeOpState('waiting_provider', t.issue, { recoverable: true });
   }
   if (auxBusy.length > 0 || troubled.length > 0) {

@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import path from 'node:path';
-import { packageVersion } from './core.mjs';
+import { PACKAGE_ROOT, packageVersion } from './core.mjs';
+import { commitWithProvenanceHelper, writeReportHelper } from './helpers.mjs';
 import { formatDoctorReport, runDoctor } from './doctor.mjs';
 import { runConfigure } from './configure.mjs';
 import {
@@ -19,7 +21,7 @@ import {
 } from './lifecycle.mjs';
 import { providerCapabilitiesSummary } from './providers/index.mjs';
 
-const VALUE_FLAGS = ['preset', 'config', 'export', 'import', 'import-v3', 'project', 'target', 'reason', 'note', 'category', 'priority'];
+const VALUE_FLAGS = ['preset', 'config', 'export', 'import', 'import-v3', 'project', 'target', 'reason', 'note', 'category', 'priority', 'spec', 'input', 'message'];
 const RECOVER_ACTIONS = ['retry', 'rebind', 'recover-agents', 'verify-retry', 'lead-consult', 'escalate-task', 'replan-task', 'reopen-phase'];
 const TARGET_REQUIRED_ACTIONS = ['retry', 'rebind', 'verify-retry', 'escalate-task', 'replan-task', 'reopen-phase'];
 
@@ -185,6 +187,15 @@ export async function main(argv = process.argv.slice(2)) {
     case 'resume':
       if (flags.queue) {
         enqueueControl({ projectDir, action: 'resume' });
+      } else if (flags.background) {
+        const { spawn } = await import('node:child_process');
+        const child = spawn(
+          process.execPath,
+          [path.join(PACKAGE_ROOT, 'bin', 'phaseherd.mjs'), 'resume', '--project', projectDir],
+          { detached: true, stdio: 'ignore', windowsHide: true }
+        );
+        child.unref();
+        console.log(`Started PhaseHerd controller in background (PID ${child.pid}) for ${projectDir}`);
       } else {
         await startWorkflow({ projectDir, resume: true });
       }
@@ -257,6 +268,26 @@ export async function main(argv = process.argv.slice(2)) {
     case 'providers':
       console.log(JSON.stringify(providerCapabilitiesSummary(), null, 2));
       return;
+
+    case 'helper': {
+      const sub = positionals[0];
+      if (sub === 'write-report') {
+        const specPath = typeof flags.spec === 'string' ? flags.spec : null;
+        const inputPath = typeof flags.input === 'string' ? flags.input : null;
+        const rawJson = !inputPath && !process.stdin.isTTY ? fs.readFileSync(0, 'utf8') : null;
+        const res = writeReportHelper({ specPath, inputPath, rawJson });
+        console.log(JSON.stringify(res));
+        return;
+      }
+      if (sub === 'commit') {
+        const specPath = typeof flags.spec === 'string' ? flags.spec : null;
+        const message = typeof flags.message === 'string' ? flags.message : null;
+        const res = commitWithProvenanceHelper({ specPath, message });
+        console.log(JSON.stringify(res));
+        return;
+      }
+      throw Error('Usage: phaseherd helper <write-report|commit> --spec <job-spec.json> [--input <json> | --message "<msg>"]');
+    }
 
     default:
       throw Error(`Unknown command '${first}'. Run 'phaseherd --help' for usage.`);

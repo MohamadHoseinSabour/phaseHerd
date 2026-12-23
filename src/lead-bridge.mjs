@@ -137,7 +137,7 @@ export function readPendingLeadRequests(stateDir) {
     try {
       const st = fs.statSync(filePath);
       if (!st.isFile()) continue;
-      out.push({ filePath, name, data: readJson(filePath) });
+      out.push({ filePath, name, data: readJson(filePath, { normalizeArrays: true }) });
     } catch (e) {
       out.push({ filePath, name, error: e.message });
     }

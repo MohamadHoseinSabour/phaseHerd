@@ -2,6 +2,28 @@
 
 All notable changes to PhaseHerd are documented in this file.
 
+## [1.3.0] — 2026-12-23
+
+Comprehensive reliability hardening release driven by analysis of 6,793 real-world production events on Windows + PowerShell 5.1 + Herdr 0.9.5.
+
+### Added
+- **Deterministic Agent Helpers (`src/helpers.mjs`, `phaseherd helper`)**:
+  - `phaseherd helper write-report --spec <job.json> --input <draft.json>`: Validates schema, stamps authoritative `jobId`/`attempt`/`inputSha`, unwraps PowerShell 5.1 array wrappers, and writes clean UTF-8 JSON (no BOM) atomically.
+  - `phaseherd helper commit --spec <job.json> --message "<msg>"`: Validates staged files against declared `scope` and protected paths, commits with exact agent author/committer and ALL required `job.trailers`, and prints the commit SHA.
+- **OpenCode Free-Tier Cooldown Detection (`detectOpenCodeCooldown` in `src/engine.mjs`)**: Detects `Free usage exceeded` countdowns from visible pane output and parks the job in `waiting_provider` instead of burning paid Codex quota on repeated `Supervisor`/`Strategist` calls.
+- **`waiting_environment` Operational State (`src/recovery.mjs`)**: Distinguishes external environment prerequisites (Docker/PostgreSQL offline) from software failures in the dashboard and `team-status.json`.
+- **Detached Background Resume (`phaseherd resume --background`)**: Launches the controller detached so closing a terminal window does not stop development.
+- **Fault-Injection Stress Suite (`tests/v130-stress.mjs`)**: Verifies Windows `EPERM`/`EBUSY` rename retries, helper scope/author/trailer/BOM safety, OpenCode cooldown parsing, `waiting_environment`, `stop -> resume` lock wait, and instant `codex resume` crash fallback.
+
+### Fixed
+- **Windows-Resilient I/O & Lock Wait (`src/core.mjs`)**: Added exponential retry backoff on `EPERM`/`EBUSY`/`EACCES` in `atomicWrite()` (with orphan `.tmp-*` cleanup) and `readJson()`. Added optional `waitMs` in `acquireLock`/`acquireRunLocks` (`5s` on `phaseherd resume`) to eliminate `stop -> resume` exit races.
+- **Unified PowerShell 5.1 array unwrapping (`src/core.mjs`, `src/lead-bridge.mjs`)**: Applies `normalizeReportArrays` consistently across `readReport`, `request.json`, and `lead-requests/*.json`.
+- **`Delivery uncertain` Auto-Recovery (`src/engine.mjs`)**: Clears uncertain state automatically once an agent starts working or writes a report, and performs one safe retry when verified idle with no report.
+- **Eliminated `Supervisor ↔ retry` Deadlock (`src/engine.mjs`)**: Allows targeted retry when `issueKind` is `invalid`, `report`, or `provider_cooldown`.
+- **Dashboard `/chat` Session Matching (`src/dashboard.mjs`)**: Uses `matchAgentCandidate()` instead of strict `liveFor()` so chat reaches Tech Lead even if Herdr temporarily cleared `name`.
+- **Conservative `Tech Lead` Pool Policy (`src/quota.mjs`)**: Keeps Tech Lead pinned to its active account unless quota enters reserve (`<= dispatchRemainingPercent`), avoiding unnecessary cross-account chat interruptions while `strategist`/`reviewer`/`supervisor` rebalance freely.
+- **Worker/Reviewer Role Guidance (`roles/worker.md`, `roles/reviewer.md`)**: Directs agents to use `writeReportHelper` and `commitHelper` and never read sibling/previous run directories.
+
 ## [1.2.6] — 2026-12-23
 
 Confirms restarted agent sessions stay alive after `codex resume` (immediately retiring stale `sessionId`s and falling back to a fresh session in the same pane) and explicitly embeds required Git author flags inside worker job prompts.

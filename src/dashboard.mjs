@@ -8,7 +8,7 @@ import { listAgents, liveFor, readVisible, ready, sendPrompt } from './herdr.mjs
 import { loadProfiles } from './config.mjs';
 import { getProvider } from './providers/index.mjs';
 import { selectPoolAccount } from './quota.mjs';
-import { switchAgentAccount } from './reconcile.mjs';
+import { matchAgentCandidate, switchAgentAccount } from './reconcile.mjs';
 import { getPreviewBranchInfo } from './preview.mjs';
 import { classifyBlocker, summarizeOperationalState, summarizeRunStatus } from './recovery.mjs';
 
@@ -913,9 +913,11 @@ export async function dashboard(db, cfg, project) {
           let deliverError = null;
           let switchedTo = null;
           try {
-            let live = liveFor(lead, listAgents());
+            const allLive = listAgents();
+            const matched = matchAgentCandidate(lead, allLive, new Set(), s.agents || []);
+            let live = matched?.entry || null;
             if (!live) throw Error('Tech Lead session not currently live in Herdr; click Reconcile Team or run phaseherd resume.');
-            // Quota-aware pool rebalancing for direct chat when Lead is idle & accountPools is enabled.
+            // Quota-aware pool rebalancing for direct chat when Lead is idle & low on quota.
             const poolCfg = cfg.quota?.accountPools?.[lead.provider];
             if (Array.isArray(poolCfg) && poolCfg.length >= 2 && ready(live) && Array.isArray(s.quota?.accounts)) {
               const profilesObj = loadProfiles();
@@ -928,13 +930,13 @@ export async function dashboard(db, cfg, project) {
                   const sw = await switchAgentAccount(s, lead, choice, adapter, (ev, d) => db.save(s, ev, d), { pollAttempts: 12, pollDelayMs: 800, restartInPane: true });
                   if (sw.restarted) {
                     switchedTo = choice.profileId;
-                    live = liveFor(lead, listAgents());
+                    live = liveFor(lead, listAgents()) || live;
                   }
                 }
               }
             }
             const prompt = `Direct user message via Dashboard (${chatId}): ${message}\nRead ${path.join(s.stateDir, 'team-status.json')} for live project status. Answer concisely in the user's language. Write your full reply atomically as UTF-8 JSON {"id":"${chatId}","at":"<ISO>","accountProfile":"${lead.profileId || 'default'}","text":"<your reply>"} to ${JSON.stringify(replyPath)} so it renders cleanly inside the Dashboard chat box. Do not modify source code or state directly; use phaseherd lead-request if a controller action is requested.`;
-            sendPrompt(lead.name, prompt);
+            sendPrompt(live.name || live.pane_id, prompt);
             delivered = true;
           } catch (e) {
             deliverError = e.message;

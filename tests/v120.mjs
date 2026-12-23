@@ -60,20 +60,30 @@ try {
     { accountKey: adapter.accountKey(profiles.profiles['codex:gpt-02']), remaining: 90, supported: true },
     { accountKey: adapter.accountKey(profiles.profiles['codex:gpt-03']), remaining: 60, supported: true },
   ];
-  const agentLead = {
-    name: 'ph-t-lead',
-    role: 'lead',
-    label: 'Tech Lead (OpenAI Codex CLI:gpt-01)',
+  const agentReviewer = {
+    name: 'ph-t-reviewer',
+    role: 'reviewer',
+    label: 'Reviewer (OpenAI Codex CLI:gpt-01)',
     provider: 'codex',
     profileId: 'gpt-01',
     accountKey: adapter.accountKey(profiles.profiles['codex:gpt-01']),
     sessionId: 'ses-old-acct1',
     profileEnv: { CODEX_HOME: profiles.profiles['codex:gpt-01'].codexHome },
   };
-  const pick = selectPoolAccount(agentLead, cfg, qRows, profiles, {});
+  const pick = selectPoolAccount(agentReviewer, cfg, qRows, profiles, {});
   assert.ok(pick);
   assert.equal(pick.profileId, 'gpt-02');
   assert.equal(pick.remaining, 90);
+
+  // Conservative Lead policy: Lead stays pinned at 20% (> dispatch 8%), switches only when low (<= 8%)!
+  const agentLeadPinned = { ...agentReviewer, name: 'ph-t-lead', role: 'lead' };
+  assert.equal(selectPoolAccount(agentLeadPinned, cfg, qRows, profiles, {}), null);
+  const lowRows = [
+    { accountKey: adapter.accountKey(profiles.profiles['codex:gpt-01']), remaining: 6, supported: true },
+    { accountKey: adapter.accountKey(profiles.profiles['codex:gpt-02']), remaining: 90, supported: true },
+  ];
+  assert.equal(selectPoolAccount(agentLeadPinned, cfg, lowRows, profiles, {})?.profileId, 'gpt-02');
+  const agentLead = agentReviewer;
 
   // Small gap below threshold -> stay put
   const tightRows = [

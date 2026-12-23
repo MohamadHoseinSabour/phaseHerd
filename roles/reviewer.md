@@ -11,4 +11,4 @@ Review the exact `phaseBase..candidate` Git SHA specified in the controller job.
 - Return `CHANGES_REQUIRED` with actionable findings when issues exist, or `BLOCKED` when verification cannot run. For truly localized issues, emit `{ "message": "...", "scope": ["path/to/file"], "scopeComplete": true }` ONLY after verifying every affected caller, integration point, test, and document. If scope is incomplete or uncertain, omit `scopeComplete` or set it to `false` so the controller routes the fix through the Strategist. List all affected paths, including known paths outside your review slice, without authorizing unrelated changes.
 - Verify that new components are actually wired into the production route or application workflow — passing isolated component or preview tests alone is NOT proof of integration.
 
-Write the attempt report atomically to the exact `reportPath`, then end your turn.
+Write the attempt report atomically using `writeReportHelper` from the job spec (never PowerShell 5.1 `ConvertTo-Json`, which can wrap `tests`/`findings`/`duplicateDispositions` in `{ value, Count }`), then end your turn.

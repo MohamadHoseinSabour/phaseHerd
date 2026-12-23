@@ -90,6 +90,9 @@ export function selectPoolAccount(agentState, cfg, quotaRows = [], profilesObj =
   const best = measurable[0];
   const curRem = current?.remaining ?? null;
   const currentLow = curRem !== null && curRem <= dispatchPct;
+  // Keep Tech Lead pinned to its active account unless quota actually enters reserve
+  // so ongoing user conversations and session continuity are not disrupted unnecessarily.
+  if (agentState.role === 'lead' && !currentLow) return null;
   const gapEnough = curRem === null || (best.remaining - curRem) >= thresholdDiff;
   if (!currentLow && !gapEnough) return null;
 
