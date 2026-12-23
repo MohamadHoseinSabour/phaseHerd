@@ -2,6 +2,14 @@
 
 All notable changes to PhaseHerd are documented in this file.
 
+## [1.2.6] — 2026-12-23
+
+Confirms restarted agent sessions stay alive after `codex resume` (immediately retiring stale `sessionId`s and falling back to a fresh session in the same pane) and explicitly embeds required Git author flags inside worker job prompts.
+
+### Fixed
+- **Post-restart session liveness verification (`src/reconcile.mjs`)**: When restarting a pane using a persisted `sessionId`, `waitForRecognition` re-checks agent liveness after a short settle window. If the CLI immediately exits (e.g. `No saved session found with ID ...`), `reconcileTeam` retires the stale `sessionId` and immediately launches a fresh session in the same pane instead of marking it started.
+- **Explicit worker Git author instruction (`src/engine.mjs`)**: Includes `git -c user.name=<agent> -c user.email=<agent>@local.invalid commit` directly in worker prompts so commits carry the exact expected author even when a restored shell pane dropped `GIT_AUTHOR_NAME`.
+
 ## [1.2.5] — 2026-12-22
 
 Fixes infinite restart loops when resuming a stale or cross-account `sessionId` (e.g. after switching accounts via `accountPools`).

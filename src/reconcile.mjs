@@ -204,11 +204,30 @@ function chooseReusableShellPane(a, panes, claimedPaneIds, allAgents) {
   ) || null;
 }
 
-async function waitForRecognition(a, expectedPaneId, pollAttempts, pollDelayMs) {
+async function waitForRecognition(a, expectedPaneId, pollAttempts, pollDelayMs, verifySettleMs = 0) {
   for (let i = 0; i < pollAttempts; i++) {
     const ls = listAgents();
     const l = ls.find((x) => x.pane_id === expectedPaneId && x.agent === a.expected);
     if (l?.terminal_id) {
+      // Confirm the process did not immediately exit (e.g. "No saved session found with ID ...").
+      if (verifySettleMs > 0) {
+        await sleep(verifySettleMs);
+        const recheck = listAgents().find((x) => x.pane_id === expectedPaneId && x.agent === a.expected);
+        if (!recheck?.terminal_id) return null;
+        if (recheck.name !== a.name) await renameWithRetry(expectedPaneId, a.name, 4, Math.min(pollDelayMs, 750));
+        a.paneId = expectedPaneId;
+        a.terminalId = recheck.terminal_id;
+        if (recheck.tab_id) a.tabId = recheck.tab_id;
+        captureSessionId(a, recheck);
+        a.provision = 'started';
+        a.liveStatus = recheck.agent_status || 'idle';
+        a.liveStatusAt = Date.now();
+        a.reconcileAttempts = 0;
+        a.reconcileNextAt = 0;
+        a.lastReconcileError = null;
+        delete a.reprofilePending;
+        return recheck;
+      }
       if (l.name !== a.name) await renameWithRetry(expectedPaneId, a.name, 4, Math.min(pollDelayMs, 750));
       a.paneId = expectedPaneId;
       a.terminalId = l.terminal_id;
@@ -479,7 +498,9 @@ export async function reconcileTeam(s, cfg, save, {
       }
 
       projection(s);
-      const recognized = await waitForRecognition(a, targetPaneId, pollAttempts, pollDelayMs);
+      // Verify restarted CLI stays alive (catches instant exits from stale/cross-account sessionIds).
+      const usedSessionId = Boolean(a.sessionId);
+      const recognized = await waitForRecognition(a, targetPaneId, pollAttempts, pollDelayMs, usedSessionId ? Math.min(pollDelayMs * 2, 2000) : 0);
       if (recognized) {
         report.restarted.push({
           agent: a.name,
@@ -498,12 +519,26 @@ export async function reconcileTeam(s, cfg, save, {
         projection(s);
       } else {
         // If resuming a persisted sessionId failed (e.g. deleted or belongs to another account profile),
-        // retire that stale sessionId so the next attempt starts cleanly instead of looping forever.
+        // retire that stale sessionId AND immediately retry fresh in the same pane when possible.
         if (a.sessionId) {
           a.retiredSessionIds = [...new Set([...(a.retiredSessionIds || []), a.sessionId])].slice(-10);
           const staleSid = a.sessionId;
           delete a.sessionId;
           save('agent-stale-session-cleared', { agent: a.name, staleSessionId: staleSid });
+          if (reused) {
+            try {
+              const freshCmd = `${buildProfilePrefix(s, a)}${a.command}`;
+              herdrExec('pane', 'run', targetPaneId, freshCmd);
+              const freshRec = await waitForRecognition(a, targetPaneId, pollAttempts, pollDelayMs, 0);
+              if (freshRec) {
+                report.restarted.push({ agent: a.name, paneId: targetPaneId, terminalId: freshRec.terminal_id, sessionId: a.sessionId || null, reused, freshFallback: true });
+                save('agent-restored', { agent: a.name, paneId: targetPaneId, terminalId: freshRec.terminal_id, sessionId: a.sessionId || null, reused, freshFallback: true });
+                projection(s);
+                agentsList = listAgents();
+                continue;
+              }
+            } catch {}
+          }
         }
         a.reconcileAttempts = (a.reconcileAttempts || 0) + 1;
         a.reconcileNextAt = Date.now() + BACKOFF_MS[Math.min(a.reconcileAttempts - 1, BACKOFF_MS.length - 1)];

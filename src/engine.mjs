@@ -1868,7 +1868,7 @@ export async function engine(store, s, cfg, opts = {}) {
             'worker',
             a,
             s.candidate,
-            `Implement only assigned task ${JSON.stringify(t)}. Read the code-memory index and local source first; reuse existing symbols and check interfaces. Commit each change locally with exact trailers from job.trailers on EVERY commit. Report tests honestly, including unrun integration-only checks. Do not dispatch other agents or modify other worktrees. If recoveryEvidence is present, inspect the preserved commits read-only (git show); reuse only relevant scoped content in NEW commits with the current job trailers. Never merge or cherry-pick a mixed old commit. Verify real application integration, not only an isolated preview or mock.`,
+            `Implement only assigned task ${JSON.stringify(t)}. Read the code-memory index and local source first; reuse existing symbols and check interfaces. Commit each change locally using exact author/committer '${a.name} <${a.name}@local.invalid>' (e.g., git -c user.name=${a.name} -c user.email=${a.name}@local.invalid commit ...) and include ALL exact trailers from job.trailers on EVERY commit. Report tests honestly, including unrun integration-only checks. Do not dispatch other agents or modify other worktrees. If recoveryEvidence is present, inspect the preserved commits read-only (git show); reuse only relevant scoped content in NEW commits with the current job trailers. Never merge or cherry-pick a mixed old commit. Verify real application integration, not only an isolated preview or mock.`,
             {
               phase: phase().id,
               scope: t.scope,
